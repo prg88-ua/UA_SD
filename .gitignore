@@ -228,3 +228,10 @@ water_management.db
 .wm_state/
 engine_state_*.json
 fo_state_*.json
+.wm-private/
+*.key
+*.pem
+*.crt
+*.pfx
+*.token
+**/*enrollments.json

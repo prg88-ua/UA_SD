@@ -19,3 +19,16 @@ build
 tools
 WaterManagement.bat
 tests
+.wm-private
+**/.wm-private
+**/*.key
+**/*.pem
+**/*.crt
+**/*.pfx
+**/*.token
+**/*enrollments.json
+Nombres.txt
+README.md
+docs
+contracts
+prompts
