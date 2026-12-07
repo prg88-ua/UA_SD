@@ -3,6 +3,7 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB_NAME = os.getenv(
@@ -35,6 +36,7 @@ def init_db(seed_demo=True):
     Path(DB_NAME).parent.mkdir(parents=True, exist_ok=True)
 
     with connection() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS operators (
                 id TEXT PRIMARY KEY,
@@ -77,9 +79,33 @@ def init_db(seed_demo=True):
                 next_offset INTEGER NOT NULL,
                 PRIMARY KEY (topic, partition_id)
             );
+            CREATE TABLE IF NOT EXISTS station_registrations (
+                ws_id TEXT PRIMARY KEY,
+                registered INTEGER NOT NULL DEFAULT 0,
+                token_hash TEXT,
+                token_expires_at REAL,
+                key_version INTEGER NOT NULL DEFAULT 0,
+                session_key BLOB,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS weather (
+                ws_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                time TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                action TEXT NOT NULL,
+                result TEXT NOT NULL,
+                details TEXT NOT NULL,
+                level TEXT NOT NULL
+            );
         """)
 
         # Permite utilizar una BD anterior sin borrar sus tablas.
+        conn.execute("BEGIN IMMEDIATE")
         columns = {
             r["name"]
             for r in conn.execute("PRAGMA table_info(watering_stations)")
@@ -120,6 +146,19 @@ def init_db(seed_demo=True):
                     ("WS-03", "Plaza Mayor"),
                 ],
             )
+
+
+def audit(actor, origin, action, result, details="", level="INFO"):
+    """Se une a la transacción que cambia el estado cuando existe."""
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    with connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO audit(time,actor,origin,action,result,details,level) VALUES (?,?,?,?,?,?,?)",
+            (timestamp, str(actor)[:100], str(origin)[:100], str(action)[:100],
+             str(result)[:100], str(details)[:1000], level),
+        )
+    return dict(id=cursor.lastrowid, time=timestamp, actor=actor, origin=origin,
+                action=action, result=result, details=details, level=level)
 
 
 if __name__ == "__main__":

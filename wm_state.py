@@ -73,6 +73,11 @@ class EngineJournal:
             pending.append(run)
         return pending
 
+    def pending(self):
+        with self.connect() as conn:
+            rows = conn.execute("SELECT payload FROM runs WHERE status='FINAL_PENDING'").fetchall()
+        return [json.loads(row[0]) for row in rows]
+
     def delivered(self, request_id):
         # Se conserva el ID para no ejecutar otra vez un START repetido.
         with self.connect() as conn:
