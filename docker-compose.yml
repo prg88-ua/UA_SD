@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
 
     ports:
-      - "9092:9092"
+      - "127.0.0.1:${KAFKA_PUBLIC_PORT:-9092}:9092"
 
     environment:
       KAFKA_NODE_ID: 1
@@ -14,7 +14,7 @@ services:
 
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:29093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://broker:29092,EXTERNAL://${KAFKA_PUBLIC_HOST:-host.docker.internal}:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://broker:29092,EXTERNAL://${KAFKA_PUBLIC_HOST:-127.0.0.1}:${KAFKA_PUBLIC_PORT:-9092}
 
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
@@ -40,32 +40,78 @@ services:
 
   central:
     build: .
-    image: water-management:local
+    image: ${WM_IMAGE:-water-management:local}
     restart: unless-stopped
-
-    environment:
-      DB_PATH: /data/water_management.db
-      WM_SEED_DEMO: ${WM_SEED_DEMO:-0}
-
     command: ["python", "WM_Central/WM_Central.py", "--socket-port", "6000", "--kafka-broker", "broker:29092"]
-
+    environment:
+      DB_PATH: "/data/water_management.db"
+      WM_SEED_DEMO: "${WM_SEED_DEMO:-0}"
+      WM_CENTRAL_CERT_FILE: "/run/wm/server.crt"
+      WM_CENTRAL_KEY_FILE: "/run/wm/server.key"
+      WM_INTERNAL_TOKEN_FILE: "/run/wm/internal.token"
     ports:
-      - "5000:5000"
-      - "6000:6000"
-
+      - "${WM_BIND:-127.0.0.1}:${WM_CENTRAL_PUBLIC_PORT:-6000}:6000"
     volumes:
       - sqlite_data:/data
+      - "${WM_PRIVATE_DIR:-./.wm-private}/central.crt:/run/wm/server.crt:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/central.key:/run/wm/server.key:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/internal.token:/run/wm/internal.token:ro"
 
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 30s
+  registry:
+    image: ${WM_IMAGE:-water-management:local}
+    restart: unless-stopped
+    command: ["python", "-m", "WM_Registry"]
+    environment:
+      DB_PATH: "/data/water_management.db"
+      WM_REGISTRY_CERT_FILE: "/run/wm/server.crt"
+      WM_REGISTRY_KEY_FILE: "/run/wm/server.key"
+      WM_REGISTRY_ENROLLMENTS_FILE: "/run/wm/enrollments.json"
+      WM_TOKEN_TTL: "${WM_TOKEN_TTL:-86400}"
+    ports:
+      - "${WM_BIND:-127.0.0.1}:${WM_REGISTRY_PUBLIC_PORT:-5444}:5444"
+    volumes:
+      - sqlite_data:/data
+      - "${WM_PRIVATE_DIR:-./.wm-private}/registry.crt:/run/wm/server.crt:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/registry.key:/run/wm/server.key:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/registry-enrollments.json:/run/wm/enrollments.json:ro"
 
-    depends_on:
-      broker:
-        condition: service_healthy
+  api_central:
+    image: ${WM_IMAGE:-water-management:local}
+    restart: unless-stopped
+    command: ["python", "-m", "API_Central"]
+    networks:
+      default:
+        aliases: [api]
+    environment:
+      WM_CENTRAL_INTERNAL_URL: "http://central:5001"
+      WM_API_CERT_FILE: "/run/wm/server.crt"
+      WM_API_KEY_FILE: "/run/wm/server.key"
+      WM_INTERNAL_TOKEN_FILE: "/run/wm/internal.token"
+      WM_ADMIN_TOKEN_FILE: "/run/wm/admin.token"
+      WM_WEATHER_TOKEN_FILE: "/run/wm/weather.token"
+      WM_FRONT_ORIGINS: "${WM_FRONT_ORIGINS:-https://localhost:5000}"
+    ports:
+      - "${WM_BIND:-127.0.0.1}:${WM_API_PUBLIC_PORT:-5443}:5443"
+    volumes:
+      - "${WM_PRIVATE_DIR:-./.wm-private}/api.crt:/run/wm/server.crt:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/api.key:/run/wm/server.key:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/internal.token:/run/wm/internal.token:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/admin.token:/run/wm/admin.token:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/weather.token:/run/wm/weather.token:ro"
+
+  front:
+    image: ${WM_IMAGE:-water-management:local}
+    restart: unless-stopped
+    command: ["python", "-m", "WM_Dashboard"]
+    environment:
+      WM_PUBLIC_API_URL: "${WM_PUBLIC_API_URL:-https://localhost:5443}"
+      WM_FRONT_CERT_FILE: "/run/wm/server.crt"
+      WM_FRONT_KEY_FILE: "/run/wm/server.key"
+    ports:
+      - "${WM_BIND:-127.0.0.1}:${WM_FRONT_PUBLIC_PORT:-5000}:5000"
+    volumes:
+      - "${WM_PRIVATE_DIR:-./.wm-private}/front.crt:/run/wm/server.crt:ro"
+      - "${WM_PRIVATE_DIR:-./.wm-private}/front.key:/run/wm/server.key:ro"
 
 volumes:
   kafka_data:

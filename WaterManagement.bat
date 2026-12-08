@@ -13,12 +13,16 @@ $script:Owner = 'water-management-bat-v1'
 $script:Image = 'water-management:bat'
 $script:Network = 'wm-lab'
 $script:ConfigKey = 'HKCU:\Software\WaterManagement\Bat'
-$script:Config = @{ Role = 'fo'; AwsHost = ''; WebPort = 5000; CentralPort = 6000; KafkaPort = 9092; SourceDir = '' }
+$script:Config = @{ Role = 'fo'; AwsHost = ''; WebPort = 5000; CentralPort = 6000; KafkaPort = 9092;
+    ApiUrl = ''; RegistryUrl = ''; KafkaHost = ''; PrivateDir = ''; FoOrigin = $env:COMPUTERNAME; SourceDir = '' }
 $script:ProjectDir = ''
 $script:SourceHash = ''
 $script:StationSettings = @{}
-$script:RequiredSources = @('Dockerfile', '.dockerignore', 'requirements.txt', 'wm_common.py', 'wm_state.py',
-    'WM_Central/database.py', 'WM_Central/WM_Central.py', 'WM_Dashboard/index.html',
+$script:RequiredSources = @('Dockerfile', 'docker-compose.yml', '.dockerignore', 'requirements.txt',
+    'wm_common.py', 'wm_state.py', 'wm_security.py', 'wm_messages.py', 'WM_Central/__init__.py', 'WM_Central/database.py', 'WM_Central/WM_Central.py',
+    'WM_Central/logs.py', 'WM_Central/station_security.py', 'WM_Central/weather.py', 'WM_Central/internal_api.py',
+    'API_Central/__main__.py', 'WM_Registry/__main__.py', 'WM_W/WM_W.py', 'WM_W/fixture.py',
+    'WM_Dashboard/__init__.py', 'WM_Dashboard/__main__.py', 'WM_Dashboard/index.html', 'WM_Dashboard/dashboard.css', 'WM_Dashboard/dashboard.js',
     'WM_FO/WM_FO.py', 'WM_WS/WM_WS_M/WM_WS_M.py', 'WM_WS/WM_WS_E/WM_WS_E.py')
 
 function Invoke-Docker {
@@ -105,7 +109,7 @@ function Set-ProjectFolder {
     param([string]$Folder)
     $candidate = $Folder.Trim().Trim('"')
     if (!(Test-ProjectFolder $candidate)) {
-        throw 'Elige la carpeta sd que contiene Dockerfile, requirements.txt y los componentes de la practica actualizada.'
+        throw 'Elige la carpeta UA_SD que contiene Dockerfile, requirements.txt y los componentes de la practica actualizada.'
     }
     $script:ProjectDir = (Resolve-Path -LiteralPath $candidate).ProviderPath
     $script:Config.SourceDir = $script:ProjectDir
@@ -117,13 +121,14 @@ function Find-ProjectFolder {
     if ($env:WM_BAT_SOURCE) { Set-ProjectFolder $env:WM_BAT_SOURCE; return }
     $batDirectory = if ($env:WM_BAT_PATH) { Split-Path -Parent $env:WM_BAT_PATH } else { '' }
     $candidates = @($batDirectory)
-    if ($batDirectory) { $candidates += Join-Path $batDirectory 'sd' }
-    $candidates += @((Get-Location).ProviderPath, (Join-Path (Get-Location).ProviderPath 'sd'), $script:Config.SourceDir)
+    # Git clone crea UA_SD: buscar ese nombre permite dejar el BAT junto a la carpeta.
+    if ($batDirectory) { $candidates += Join-Path $batDirectory 'UA_SD' }
+    $candidates += @((Get-Location).ProviderPath, (Join-Path (Get-Location).ProviderPath 'UA_SD'), $script:Config.SourceDir)
     foreach ($folder in $candidates) {
         if (Test-ProjectFolder $folder) { Set-ProjectFolder $folder; return }
     }
-    if (!$Prompt) { throw 'No se encuentra el proyecto. Coloca el BAT dentro de sd o indica su carpeta como segundo argumento.' }
-    Set-ProjectFolder (Read-Host 'Ruta de la carpeta sd con el codigo descargado')
+    if (!$Prompt) { throw 'No se encuentra el proyecto. Coloca el BAT dentro de UA_SD o indica su carpeta como segundo argumento.' }
+    Set-ProjectFolder (Read-Host 'Ruta de la carpeta UA_SD con el codigo descargado')
 }
 
 function Get-ProjectHash {
@@ -149,6 +154,18 @@ function Get-ProjectHash {
     } finally { $sha.Dispose() }
 }
 
+function Get-LocalIPv4 {
+    # IPv4 del adaptador activo con puerta de enlace (la red del laboratorio).
+    # Si Windows no la ofrece, se mantiene el nombre del equipo como antes.
+    try {
+        $address = Get-NetIPConfiguration -ErrorAction Stop |
+            Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } |
+            ForEach-Object { $_.IPv4Address.IPAddress } | Select-Object -First 1
+        if ($address) { return [string]$address }
+    } catch {}
+    return $env:COMPUTERNAME
+}
+
 function Set-Config {
     $role = (Read-Host "Perfil fo (operarios) o ws (estaciones) [$($script:Config.Role)]").Trim().ToLowerInvariant()
     if (!$role) { $role = $script:Config.Role }
@@ -161,7 +178,33 @@ function Set-Config {
     $web = Read-Number "Puerto del panel [$($script:Config.WebPort)]" $script:Config.WebPort 65535 1
     $central = Read-Number "Puerto TCP de Central [$($script:Config.CentralPort)]" $script:Config.CentralPort 65535 1
     $kafka = Read-Number "Puerto Kafka [$($script:Config.KafkaPort)]" $script:Config.KafkaPort 65535 1
-    $script:Config = @{Role=$role; AwsHost=$awsAddress; WebPort=$web; CentralPort=$central; KafkaPort=$kafka; SourceDir=$script:ProjectDir}
+    $kafkaDefault = if ($script:Config.KafkaHost) { $script:Config.KafkaHost } else { $awsAddress }
+    $kafkaHost = (Read-Host "Host Kafka accesible desde Docker [$kafkaDefault]").Trim()
+    if (!$kafkaHost) { $kafkaHost = $kafkaDefault }
+    if ($kafkaHost -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*$') { throw 'Host Kafka invalido.' }
+    $apiDefault = if ($script:Config.ApiUrl) { $script:Config.ApiUrl } else { "https://${awsAddress}:5443" }
+    $registryDefault = if ($script:Config.RegistryUrl) { $script:Config.RegistryUrl } else { "https://${awsAddress}:5444" }
+    $api = (Read-Host "URL HTTPS de API_Central [$apiDefault]").Trim()
+    $registry = (Read-Host "URL HTTPS de Registry [$registryDefault]").Trim()
+    if (!$api) { $api = $apiDefault }
+    if (!$registry) { $registry = $registryDefault }
+    foreach ($address in @($api, $registry)) {
+        if ($address -notmatch '^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?$') { throw 'Usa una URL HTTPS con puerto opcional.' }
+    }
+    $private = (Read-Host "Carpeta privada de este PC [$($script:Config.PrivateDir)]").Trim()
+    if (!$private) { $private = $script:Config.PrivateDir }
+    if (!(Test-Path -LiteralPath $private -PathType Container)) { throw 'Carpeta privada no encontrada.' }
+    $origin = $script:Config.FoOrigin
+    if ($role -eq 'fo') {
+        # La auditoria pide la IP del FO. Kafka no la revela a Central, asi que
+        # se declara; por defecto se propone la IPv4 real de este PC.
+        if (!$origin -or $origin -eq $env:COMPUTERNAME) { $origin = Get-LocalIPv4 }
+        $inputOrigin = (Read-Host "IP declarada del PC 1 [$origin]").Trim()
+        if ($inputOrigin) { $origin = $inputOrigin }
+    }
+    $script:Config = @{Role=$role; AwsHost=$awsAddress; WebPort=$web; CentralPort=$central; KafkaPort=$kafka;
+        ApiUrl=$api.TrimEnd('/'); RegistryUrl=$registry.TrimEnd('/'); KafkaHost=$kafkaHost; PrivateDir=$private; FoOrigin=$origin;
+        SourceDir=$script:ProjectDir}
     if ($script:StationSettings.Count -gt 0 -or @(Get-LocalIdentities).Count -gt 0) {
         $reset = (Read-Host "Reiniciar contador de IDs y olvidar componentes previos? [s/N]").Trim().ToLowerInvariant()
         if ($reset -eq 's') {
@@ -177,12 +220,21 @@ function Set-Config {
 
 function Invoke-Central {
     param([string]$Path, [object]$Body = $null)
-    $url = 'http://{0}:{1}{2}' -f $script:Config.AwsHost, $script:Config.WebPort, $Path
+    $url = $script:Config.ApiUrl + $Path
     if ($null -ne $Body) {
+        $token = [IO.File]::ReadAllText((Get-PrivateFile 'admin.token')).Trim()
         $json = $Body | ConvertTo-Json -Depth 8 -Compress
-        return Invoke-RestMethod -Uri $url -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 10
+        return Invoke-RestMethod -Uri $url -Method Post -Headers @{Authorization="Bearer $token"} -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 10
     }
     return Invoke-RestMethod -Uri $url -TimeoutSec 10
+}
+
+function Get-PrivateFile {
+    param([string]$FileName)
+    if (!$script:Config.PrivateDir) { throw 'Configura la carpeta privada desde el menu C.' }
+    $path = Join-Path $script:Config.PrivateDir $FileName
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Falta el fichero privado $FileName." }
+    return (Get-Item -LiteralPath $path).FullName
 }
 
 function Assert-Central {
@@ -302,6 +354,7 @@ function Get-NewIdentities {
 function Get-PartSignature {
     param([string]$Identity, [string]$Batch, [hashtable]$Station)
     $signature = '{0}|{1}|{2}|{3}|{4}' -f $script:Config.AwsHost, $script:Config.WebPort, $script:Config.CentralPort, $script:Config.KafkaPort, $Batch
+    $signature += "|$($script:Config.ApiUrl)|$($script:Config.RegistryUrl)|$($script:Config.KafkaHost)|$($script:Config.PrivateDir)|$($script:Config.FoOrigin)"
     if ($Identity.StartsWith('WS-')) {
         # Una huella evita meter comillas de JSON en un argumento nativo de
         # Windows PowerShell. Sirve para detectar cambios, no para autenticarse.
@@ -317,8 +370,8 @@ function Get-PartSignature {
 function Get-ConsoleCode {
     param([string]$Name, [string]$Part)
     # Nombre y tipo proceden de etiquetas propias y se validan antes de usarlos.
-    if ($Name -notmatch '^wm-lab-(fo|monitor|engine)-(FO|WS)-[0-9]{2,6}$') { throw 'Nombre de contenedor invalido.' }
-    if ($Part -notin @('fo', 'monitor', 'engine')) { throw 'Componente invalido.' }
+    if ($Name -ne 'wm-lab-weather' -and $Name -notmatch '^wm-lab-(fo|monitor|engine)-(FO|WS)-[0-9]{2,6}$') { throw 'Nombre de contenedor invalido.' }
+    if ($Part -notin @('fo', 'monitor', 'engine', 'weather')) { throw 'Componente invalido.' }
     $command = if ($Part -eq 'monitor') {
         # La terminal controla el proceso: Ctrl+C debe detener el Monitor,
         # no solamente cerrar un visor de logs que deje la WS conectada.
@@ -358,20 +411,34 @@ function Start-Part {
         if ($Identity.StartsWith('WS-')) {
             $argsList += @('--label', "wm.location=$($Station.Location)", '--label', "wm.monitor-port=$($Station.MonitorPort)")
         }
-        if ($Part -in @('fo', 'engine')) {
+        if ($Part -in @('fo', 'monitor', 'engine')) {
             $argsList += @('--mount', "source=$name-data,target=/data")
+        }
+        if ($Part -eq 'fo') {
+            $argsList += @('--env', "WM_FO_ORIGIN=$($script:Config.FoOrigin)")
+        }
+        if ($Part -eq 'monitor') {
+            $argsList += @('--mount', "source=wm-lab-keys-$Identity,target=/keys",
+                '--mount', "type=bind,source=$(Get-PrivateFile 'ca.crt'),target=/run/wm/ca.crt,readonly",
+                '--mount', "type=bind,source=$(Get-PrivateFile "$Identity.token"),target=/run/wm/enroll.token,readonly")
+        }
+        if ($Part -eq 'engine') {
+            $argsList += @('--mount', "source=wm-lab-keys-$Identity,target=/keys,readonly")
         }
         if ($Part -eq 'fo' -and $Batch) {
             $argsList += @('--mount', "type=bind,source=$Batch,target=/app/lote.txt,readonly")
         }
-        $broker = '{0}:{1}' -f $script:Config.AwsHost, $script:Config.KafkaPort
+        $brokerHost = if ($script:Config.KafkaHost) { $script:Config.KafkaHost } else { $script:Config.AwsHost }
+        $broker = '{0}:{1}' -f $brokerHost, $script:Config.KafkaPort
         $command = switch ($Part) {
             'fo' { @('WM_FO/WM_FO.py', '--kafka-broker', $broker, '--id-operario', $Identity) }
             'monitor' { @('WM_WS/WM_WS_M/WM_WS_M.py', '--central-host', $script:Config.AwsHost,
                 '--central-port', [string]$script:Config.CentralPort, '--monitor-port', [string]$Station.MonitorPort,
-                '--ws-id', $Identity, '--location', $Station.Location) }
+                '--ws-id', $Identity, '--location', $Station.Location, '--monitor-bind', '0.0.0.0',
+                '--registry-url', $script:Config.RegistryUrl, '--ca-file', '/run/wm/ca.crt',
+                '--enrollment-file', '/run/wm/enroll.token', '--keys-dir', '/keys', '--register') }
             'engine' { @('WM_WS/WM_WS_E/WM_WS_E.py', '--monitor-host', "wm-lab-monitor-$Identity",
-                '--monitor-port', [string]$Station.MonitorPort, '--kafka-broker', $broker) }
+                '--monitor-port', [string]$Station.MonitorPort, '--kafka-broker', $broker, '--keys-dir', '/keys') }
         }
         if ($Part -eq 'fo' -and $Batch) { $command += @('--file', '/app/lote.txt') }
         Invoke-Docker -Arguments ($argsList + @($script:Image, 'python') + $command) | Out-Null
@@ -401,11 +468,10 @@ function Start-Identity {
         }
     }
     Write-Host "Abriendo/recuperando $Identity..."
-    $body = if ($script:Config.Role -eq 'fo') {
-        @{operators=@(@{id=$Identity; name="Operario_$Identity"})}
-    } else { @{stations=@(@{id=$Identity; location=$Station.Location})} }
-    try { Invoke-Central '/api/catalog' $body | Out-Null }
-    catch { throw "No se pudo registrar $Identity. Actualiza Central en AWS con esta version. $($_.Exception.Message)" }
+    if ($script:Config.Role -eq 'fo') {
+        $body = @{operators=@(@{id=$Identity; name="Operario_$Identity"})}
+        Invoke-Central '/api/catalog' $body | Out-Null
+    }
     if ($script:Config.Role -eq 'fo') { Start-Part $Identity 'fo' $Batch }
     else {
         Start-Part $Identity 'monitor' '' $Station
@@ -489,7 +555,7 @@ function Start-Launcher {
     if ($env:WM_BAT_ACTION -in @('--help', '/?')) {
         Write-Host 'WaterManagement.bat: doble clic, perfil fo o ws, IP de AWS y menu.'
         Write-Host 'Requiere Windows PowerShell 5.1 y Docker Desktop con contenedores Linux.'
-        Write-Host 'Usa el codigo descargado: coloca el BAT dentro de sd o selecciona su carpeta.'
+        Write-Host 'Usa el codigo descargado: coloca el BAT dentro de UA_SD o selecciona su carpeta.'
         Write-Host 'No requiere Python local. --check [carpeta] comprueba las fuentes; --project carpeta abre el menu con esa ruta.'
         return
     }
@@ -504,7 +570,7 @@ function Start-Launcher {
     if ($osType -ne 'linux') { throw 'Activa los contenedores Linux en Docker Desktop.' }
     Read-Config
     Find-ProjectFolder
-    if (!$script:Config.AwsHost) { Set-Config }
+    if (!$script:Config.AwsHost -or !$script:Config.ApiUrl) { Set-Config }
     else { Save-Config }
     $mutex = New-Object Threading.Mutex($false, 'Local\WaterManagementBat')
     $locked = $false
@@ -517,7 +583,7 @@ function Start-Launcher {
             Write-Host '1. Abrir varias    2. Anadir una    3. Crear/recuperar ID (WS: ubicacion y puerto)'
             Write-Host '4. Terminales   5. Estado          6. Cerrar ID'
             Write-Host '7. Simular caida  8. CLEAN local   9. Preparar imagen'
-            Write-Host 'C. Configurar   P. Panel web   0. Salir'
+            Write-Host 'C. Configurar   P. Panel web   W. Meteorologia (PC 1)   0. Salir'
             try {
                 $option = (Read-Host 'Opcion').Trim().ToUpperInvariant()
                 switch ($option) {
@@ -566,7 +632,8 @@ function Start-Launcher {
                     '8' { Clear-Local }
                     '9' { Ensure-Image }
                     'C' { Set-Config }
-                    'P' { Start-Process ('http://{0}:{1}' -f $script:Config.AwsHost, $script:Config.WebPort) | Out-Null }
+                    'P' { Start-Process ('https://{0}:{1}' -f $script:Config.AwsHost, $script:Config.WebPort) | Out-Null }
+                    'W' { Start-Weather }
                     '0' {
                         if ((Read-Host 'Cerrar componentes con CLEAN antes de salir? [s/N]').Trim().ToLowerInvariant() -eq 's') { Clear-Local }
                         return
@@ -579,6 +646,29 @@ function Start-Launcher {
         if ($locked) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }
+}
+
+function Start-Weather {
+    if ($script:Config.Role -ne 'fo') { throw 'Meteorologia corresponde al perfil fo del PC 1.' }
+    Ensure-Image; Ensure-Network
+    $name = 'wm-lab-weather'
+    $current = Get-Container $name
+    if ($null -ne $current -and $current.Config.Labels.'wm.launcher' -ne $script:Owner) {
+        throw 'El contenedor de meteorologia pertenece a otro despliegue.'
+    }
+    if ($null -eq $current) {
+        Invoke-Docker -Arguments @('create', '-it', '--name', $name, '--network', $script:Network,
+            '--label', "wm.launcher=$script:Owner",
+            '--mount', 'source=wm-lab-weather-data,target=/data',
+            '--mount', "type=bind,source=$(Get-PrivateFile 'ca.crt'),target=/run/wm/ca.crt,readonly",
+            '--mount', "type=bind,source=$(Get-PrivateFile 'weather.token'),target=/run/wm/weather.token,readonly",
+            '--mount', "type=bind,source=$(Get-PrivateFile 'openweather.key'),target=/run/wm/openweather.key,readonly",
+            $script:Image, 'python', '-m', 'WM_W.WM_W', '--registry-url', $script:Config.RegistryUrl,
+            '--api-url', $script:Config.ApiUrl, '--ca-file', '/run/wm/ca.crt',
+            '--token-file', '/run/wm/weather.token', '--key-file', '/run/wm/openweather.key') | Out-Null
+    }
+    if ($null -eq $current -or !$current.State.Running) { Invoke-Docker -Arguments @('start', $name) | Out-Null }
+    Open-Console $name 'weather'
 }
 
 # Las pruebas cargan las funciones sin abrir ventanas ni tocar Docker/registro.

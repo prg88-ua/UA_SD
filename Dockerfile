@@ -10,6 +10,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-EXPOSE 5000 6000
+EXPOSE 5000 5001 5443 5444 6000
 
 CMD ["python", "WM_Central/WM_Central.py", "--socket-port", "6000", "--kafka-broker", "broker:29092"]
