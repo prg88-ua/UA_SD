@@ -2,8 +2,10 @@
 import argparse
 from collections import defaultdict, deque
 import json
+import os
 from pathlib import Path
 import signal
+import socket
 import sys
 import time
 import uuid
@@ -11,6 +13,7 @@ import uuid
 # También admite: python WM_FO/WM_FO.py desde la raíz del proyecto.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wm_common import field, messages, open_bus, publish
+from wm_messages import label, request_denied
 from wm_state import atomic_json, safe_id, state_dir
 from kafka.errors import KafkaError
 
@@ -73,12 +76,14 @@ def get_stations(producer, consumer, operator_id):
     saved = load_fo_state(operator_id).get("pending")
     publish(producer, "fo_requests", {
         "type": "LIST", "id": listing_id, "operator": operator_id,
+        "origin": os.getenv("WM_FO_ORIGIN") or socket.gethostname(),
         "recover_id": saved["id"] if saved else None,
     })
     try:
         for message in wait_response(consumer, listing_id, 20):
             if message["type"] == "DENIED":
-                raise ValueError(f"Operario '{operator_id}': {message['reason']}")
+                raise ValueError(f"Operario '{operator_id}': "
+                                 f"{message.get('detail') or request_denied(message['reason'])}")
             if message["type"] == "STATIONS":
                 return (message.get("stations", []), message.get("active_order"),
                         message.get("last_completed"))
@@ -93,7 +98,9 @@ def show_result(operator_id, result):
         if not result.get("final", True):
             print("[AVISO] Última medida disponible; el Engine puede corregirla al recuperarse.")
     else:
-        print(f"[DENEGADO] {result['reason']}")
+        # Central envía el código (reason) y, desde esta versión, el texto
+        # (detail). Con un Central antiguo se redacta aquí a partir del código.
+        print(f"[DENEGADO] {result.get('detail') or request_denied(result['reason'], result.get('ws'))}")
     state = load_fo_state(operator_id)
     pending = state.get("pending")
     if pending is None or pending["id"] == result["id"]:
@@ -126,7 +133,8 @@ def execute_irrigation(producer, consumer, operator_id, ws, duration, known_stat
     if state.get("pending"):
         raise ValueError("Hay una orden pendiente: consulta su recuperación antes de pedir otra.")
     request = dict(type="REQUEST", id=uuid.uuid4().hex, operator=operator_id,
-                   ws=ws, duration=duration, submitted_at=time.time())
+                   ws=ws, duration=duration, submitted_at=time.time(),
+                   origin=os.getenv("WM_FO_ORIGIN") or socket.gethostname())
     state["pending"] = request
     save_fo_state(operator_id, state)
     # Si se pierde el ACK, al reiniciar se reenvía ESTE ID, no una orden nueva.
@@ -164,7 +172,10 @@ def execute_file(producer, consumer, operator_id, path, stations):
         lines = [(n, line.strip()) for n, line in enumerate(stream, 1) if line.strip()]
     for index, (number, line) in enumerate(lines):
         try:
-            ws, text = line.split(",")
+            fields = line.split(",")
+            if len(fields) != 2:
+                raise ValueError("Formato esperado: ID de estación,segundos")
+            ws, text = fields
             execute_irrigation(producer, consumer, operator_id, ws.strip(), int(text), stations)
         except ValueError as error:
             print(f"[ERROR] Línea {number}: {error}")
@@ -216,7 +227,10 @@ def run(args):
                 check_recovery(producer, consumer, args.id_operario, active, completed)
                 if option == "1":
                     for station in stations:
-                        print(f"{station['id']} | {station['location']} | {station['status']}")
+                        # Estado legible y, si lo hay, su motivo (clima, bloqueo...).
+                        detail = station.get("status_detail")
+                        print(f"{station['id']} | {station['location']} | {label(station['status'])}"
+                              + (f" · {detail}" if detail else ""))
                 elif option == "2":
                     available = [s["id"] for s in stations if s["status"] == "AVAILABLE"]
                     print("Estaciones disponibles: " + (", ".join(available) or "Ninguna"))

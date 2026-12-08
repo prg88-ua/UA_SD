@@ -1,0 +1,101 @@
+:root {
+    color-scheme: dark;
+    font: 16px/1.5 system-ui, sans-serif;
+    background: #111827;
+    color: #e5e7eb;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; padding: clamp(14px, 3vw, 36px); }
+main { max-width: 1330px; margin: auto; }
+h1, h2, p { margin: 0; }
+h1 { font-size: clamp(1.45rem, 3vw, 1.95rem); color: #60a5fa; }
+h2 { font-size: 1.1rem; }
+.page-header, .terminal-heading, .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px 14px;
+}
+.page-header { margin-bottom: 20px; align-items: start; }
+#api-status, #logs-status, #action-status, .muted, .meta { color: #aab8ca; }
+#api-status, #action-status { margin-top: 6px; }
+.notice[data-kind="error"], .problem { color: #fca5a5 !important; }
+.notice[data-kind="ok"] { color: #86efac !important; }
+.notice[data-kind="stale"], .warning { color: #fcd34d !important; }
+summary { padding: 5px 0; cursor: pointer; color: #bfdbfe; }
+.admin-form { display: grid; gap: 5px; }
+.admin-form input { max-width: 14rem; }
+.admin-form input, button {
+    border: 1px solid #536278;
+    border-radius: 6px;
+    background: #263449;
+    color: #f8fafc;
+    padding: 5px 10px;
+    font: inherit;
+    font-size: .85rem;
+}
+button { cursor: pointer; }
+button:hover { filter: brightness(1.23); }
+button:disabled { opacity: .56; cursor: default; }
+button:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid #93c5fd; }
+.global-actions { justify-content: start; margin: 0 0 12px; }
+.blue { background: #1d4ed8; }
+.orange { background: #9a3412; }
+.green { background: #166534; }
+.red { background: #991b1b; }
+.summary-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 10px;
+    margin: 15px 0;
+}
+.summary-card, .panel {
+    background: #1f2937;
+    border: 1px solid #384354;
+    border-radius: 9px;
+}
+.summary-card { border-top: 3px solid var(--status); padding: 11px 15px; }
+.summary-card strong { display: block; font-size: 1.55rem; }
+.available { --status: #22c55e; }
+.watering { --status: #22c55e; }
+.leak { --status: #dc2626; }
+.out-of-service { --status: #f97316; }
+.offline { --status: #9ca3af; }
+.panel h2 { padding: 12px 15px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th, td { padding: 11px 15px; vertical-align: top; }
+th { color: #cbd5e1; background: #374151; white-space: nowrap; font-size: .87rem; }
+tr + tr { border-top: 1px solid #384354; }
+td { font-size: .9rem; }
+td .meta, td small { display: block; }
+.id { font: 600 1rem/1.5 Consolas, monospace; }
+.badge {
+    display: inline-block;
+    border: 1px solid var(--status);
+    border-radius: 14px;
+    padding: 1px 9px;
+    white-space: nowrap;
+}
+.badge::before { content: ""; display: inline-block; border-radius: 50%; width: .56rem; height: .56rem;
+    margin-inline-end: .38rem; background: var(--status); }
+@keyframes blink { 50% { opacity: .35; } }
+.watering.badge::before { animation: blink 1.5s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .watering.badge::before { animation: none; } }
+.measure { color: #bfdbfe; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.secondary-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+    gap: 14px; margin: 14px 0; }
+.secondary-panels ul { margin: 0; padding: 0 15px 12px 35px; }
+.secondary-panels li { overflow-wrap: anywhere; }
+.terminal-heading { padding: 6px 15px; }
+.terminal-heading h2 { padding: 6px 0; }
+.log-terminal { background: #080d16; color: #cbd5e1; font: 13px/1.7 Consolas, monospace;
+    height: 245px; max-height: 50vh; overflow-y: auto; padding: 13px 15px; overflow-wrap: anywhere;
+    border-radius: 0 0 9px 9px; }
+.log-terminal div { white-space: pre-wrap; }
+.log-time { color: #aab8ca; }
+.log-level { color: #67e8f9; }
+.log-warning .log-level, .log-warning .log-message { color: #fcd34d; }
+.log-error .log-level, .log-error .log-message { color: #fca5a5; }
