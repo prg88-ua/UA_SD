@@ -5,7 +5,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from flask import Flask, Response, jsonify, request
 
-from wm_security import NoRedirect, bearer, matches, secret_file, station_id, tls_server
+from wm_security import (NoRedirect, bearer, matches, secret_file, serve_flask_tls, station_id,
+                         tls_server)
 
 
 def create_app(upstream, internal_token, admin_token, weather_token, cors_origins, opener=None):
@@ -81,9 +82,11 @@ def main():
         raise ValueError("Configura tres secretos fuertes e independientes para API_Central")
     context = tls_server(os.environ["WM_API_CERT_FILE"], os.environ["WM_API_KEY_FILE"])
     origins = {value.strip() for value in os.getenv("WM_FRONT_ORIGINS", "").split(",") if value.strip()}
-    create_app(os.getenv("WM_CENTRAL_INTERNAL_URL", "http://central:5001"),
-               internal, admin, weather, origins).run(
-        host="0.0.0.0", port=int(os.getenv("WM_API_PORT", "5443")), ssl_context=context)
+    app = create_app(os.getenv("WM_CENTRAL_INTERNAL_URL", "http://central:5001"),
+                     internal, admin, weather, origins)
+    # No app.run(ssl_context=...): un cliente que no completa el saludo TLS
+    # bloquearía la API para todos (ver wm_security.serve_tls).
+    serve_flask_tls(app, "0.0.0.0", int(os.getenv("WM_API_PORT", "5443")), context)
 
 
 if __name__ == "__main__":

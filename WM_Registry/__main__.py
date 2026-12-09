@@ -7,7 +7,7 @@ from flask import Flask, jsonify, request
 
 from WM_Central.database import audit, connection, init_db
 from wm_common import field
-from wm_security import (bearer, matches, new_token, secret_file, station_id,
+from wm_security import (bearer, matches, new_token, secret_file, serve_flask_tls, station_id,
                          tls_server, token_digest)
 
 
@@ -131,8 +131,9 @@ def main():
     load_enrollments(path)
     context = tls_server(os.environ["WM_REGISTRY_CERT_FILE"], os.environ["WM_REGISTRY_KEY_FILE"])
     init_db(seed_demo=False)
-    create_app(lambda: load_enrollments(path), int(os.getenv("WM_TOKEN_TTL", "86400"))).run(
-        host="0.0.0.0", port=int(os.getenv("WM_REGISTRY_PORT", "5444")), ssl_context=context)
+    app = create_app(lambda: load_enrollments(path), int(os.getenv("WM_TOKEN_TTL", "86400")))
+    # Saludo TLS por conexión: un cliente mudo no deja sin Registry a las WS.
+    serve_flask_tls(app, "0.0.0.0", int(os.getenv("WM_REGISTRY_PORT", "5444")), context)
 
 
 if __name__ == "__main__":

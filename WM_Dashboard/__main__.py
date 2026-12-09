@@ -5,8 +5,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import ssl
 from urllib.parse import urlsplit
+
+from wm_security import serve_tls, tls_server
 
 
 ROOT = Path(__file__).resolve().parent
@@ -87,14 +88,15 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     with ThreadingHTTPServer((args.bind, args.port), handler) as server:
-        if args.cert_file:
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.minimum_version = ssl.TLSVersion.TLSv1_2
-            context.load_cert_chain(args.cert_file, args.key_file)
-            server.socket = context.wrap_socket(server.socket, server_side=True)
         print(f"[FRONT] Puerto {server.server_port}. API pública {api_origin(args.api_url)}", flush=True)
         try:
-            server.serve_forever()
+            if args.cert_file:
+                # No se cifra server.socket: el saludo TLS se haría en accept()
+                # y un cliente mudo bloquearía el panel para todos. serve_tls lo
+                # hace en el hilo de cada conexión (ver wm_security).
+                serve_tls(server, tls_server(args.cert_file, args.key_file))
+            else:
+                server.serve_forever()
         except KeyboardInterrupt:
             pass
 

@@ -88,6 +88,57 @@ def tls_server(cert, key):
     return context
 
 
+def serve_tls(server, context, handshake_timeout=5, idle_timeout=30):
+    """Sirve HTTPS haciendo el saludo TLS en el hilo propio de cada conexión.
+
+    Lo habitual (``ssl_context=`` en Flask o envolver ``server.socket``) cifra el
+    socket que ESCUCHA, y entonces el saludo TLS ocurre dentro de ``accept()``,
+    en el único hilo que acepta conexiones y sin tiempo límite. Un cliente que
+    abre TCP y no habla (una preconexión del navegador, un escáner de puertos)
+    deja a todos los demás esperando: el panel ve timeouts y pasa a amarillo.
+
+    Aquí ``accept()`` solo acepta. El saludo se hace en el hilo de la conexión y
+    con tiempo límite, así un cliente lento o mudo solo se bloquea a sí mismo.
+    ``server`` es cualquier servidor de ``socketserver`` con hilos (el de
+    Werkzeug o ``ThreadingHTTPServer``) creado SIN TLS.
+    """
+    plain_finish = server.finish_request
+
+    def finish_request(request, client_address):
+        request.settimeout(handshake_timeout)
+        try:
+            connection = context.wrap_socket(request, server_side=True)
+        except (OSError, ValueError):
+            # Saludo fallido, abandonado o que no es TLS: solo cae esta conexión.
+            return
+        try:
+            # Una conexión keep-alive inactiva libera su hilo pasado este tiempo.
+            connection.settimeout(idle_timeout)
+            plain_finish(connection, client_address)
+        finally:
+            connection.close()
+
+    # socketserver llama a self.finish_request desde el hilo de cada conexión;
+    # el atributo de instancia sustituye al método solo en este servidor.
+    server.finish_request = finish_request
+    server.serve_forever()
+
+
+def serve_flask_tls(app, host, port, context):
+    """Arranca una app Flask en HTTPS con ``serve_tls`` (ver arriba)."""
+    from werkzeug.serving import make_server  # import local: solo lo usan los servidores HTTP
+
+    server = make_server(host, port, app, threaded=True)
+    # Sin pasar ssl_context a make_server (cifraría el socket que escucha), pero
+    # con el atributo puesto para que Werkzeug marque las peticiones como https.
+    server.ssl_context = context
+    print(f" * HTTPS en {host}:{port} (saludo TLS por conexión)", flush=True)
+    try:
+        serve_tls(server, context)
+    except KeyboardInterrupt:
+        pass
+
+
 def https_url(value):
     parsed = urlsplit(value)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
