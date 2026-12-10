@@ -1,6 +1,7 @@
 """Comprobaciones reproducibles sobre un Compose de ensayo y dos parejas WS.
 
-El cliente prueba Kafka real desde Windows y usa HTTPS con la CA de ensayo.
+El cliente prueba Kafka real desde Windows, WM_Registry por HTTPS con la CA de
+ensayo y API_Central por HTTP.
 Las credenciales se leen en memoria y solo se imprimen códigos y resultados.
 """
 import argparse
@@ -33,7 +34,8 @@ class Lab:
 
     def call(self, service, path, method="GET", body=None, token=None, status=200):
         port = self.args.api if service == "api" else self.args.registry
-        req = Request(f"https://127.0.0.1:{port}{path}", method=method,
+        scheme = "http" if service == "api" else "https"
+        req = Request(f"{scheme}://127.0.0.1:{port}{path}", method=method,
                       data=json.dumps(body).encode() if body is not None else None,
                       headers={"Content-Type": "application/json"})
         if token:
@@ -100,17 +102,17 @@ class Lab:
         return order
 
     def action(self, station, action):
-        return self.call("api", f"/api/stations/{station}/{action}", "POST", {}, self.token("admin"))
+        return self.call("api", f"/api/stations/{station}/{action}", "POST", {})
 
     def catalog(self):
         operators = [{"id": f"FO-0{i}", "name": f"Operario de ensayo {i}"} for i in range(1, 4)]
-        return self.call("api", "/api/catalog", "POST", {"operators": operators}, self.token("admin"))
+        return self.call("api", "/api/catalog", "POST", {"operators": operators})
 
     def observation(self, city, temperature, rain, *, error=None):
         stamp = time.time()
         obs = None if temperature is None else dict(observed_at=stamp, temperature=temperature, rain=rain)
         body = dict(city=city, source="simulated", sampled_at=stamp, observation=obs, error=error)
-        return self.call("api", "/api/weather/WS-01", "PUT", body, self.token("weather"))
+        return self.call("api", "/api/weather/WS-01", "PUT", body)
 
     def authenticate(self, station, token):
         with socket.create_connection(("127.0.0.1", self.args.central), timeout=5) as raw:
@@ -156,7 +158,7 @@ def basic(lab):
 
 def registry(lab):
     station = {"id": "WS-03", "location": "Estación externa de ensayo"}
-    lab.call("api", "/api/catalog", "POST", {"stations": [station]}, lab.token("admin"))
+    lab.call("api", "/api/catalog", "POST", {"stations": [station]})
     assert lab.authenticate(station["id"], "inventado")["error"] == "NO_REGISTRADA"
     lab.call("registry", "/stations", "POST", station, status=401)
     lab.call("registry", "/stations", "POST", station, lab.token("WS-02"), status=401)
@@ -168,7 +170,6 @@ def registry(lab):
     assert lab.authenticate("WS-03", renewed["token"])["type"] == "AUTH_OK"
     lab.call("registry", "/stations/WS-03", "DELETE", token=lab.token("WS-03"), status=204)
     assert lab.authenticate("WS-03", renewed["token"])["error"] == "NO_REGISTRADA"
-    lab.call("api", "/api/stations/WS-01/revoke", "POST", {}, status=401)
     print("Registry: alta y baja HTTPS, credenciales erróneas y ajenas, catálogo y renovación", flush=True)
 
 

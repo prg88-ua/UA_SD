@@ -33,11 +33,16 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def service_url(value, *, simulate=False):
+def service_url(value, *, simulate=False, plain=False):
+    """Valida la URL de un servicio.
+
+    WM_Registry se consulta siempre por HTTPS (canal seguro que exige la guía).
+    API_Central (``plain=True``) y el simulador meteorológico admiten HTTP.
+    """
     if not value:
         raise ValueError("Indique la URL del servicio")
     parsed = urlsplit(value)
-    schemes = ("https", "http") if simulate else ("https",)
+    schemes = ("https", "http") if simulate or plain else ("https",)
     if (
         parsed.scheme not in schemes
         or not parsed.hostname
@@ -46,7 +51,7 @@ def service_url(value, *, simulate=False):
         or parsed.username is not None
         or parsed.port == 0
     ):
-        raise ValueError("URL de servicio inválida. Use HTTPS salvo en el simulador meteorológico")
+        raise ValueError("URL de servicio inválida. WM_Registry exige HTTPS")
     return value.rstrip("/")
 
 
@@ -188,17 +193,17 @@ class Registry:
 
 
 class CentralApi:
-    def __init__(self, client, url, token_file):
+    """Publica en API_Central (PUT /api/weather/<ws>) el clima de cada estación."""
+
+    def __init__(self, client, url):
         self.client = client
-        self.url = service_url(url)
-        self.token_file = token_file
+        self.url = service_url(url, plain=True)
 
     def publish(self, station, report):
         self.client.request(
             f"{self.url}/api/weather/{quote(station, safe='')}",
             method="PUT",
             body=report,
-            token=secret_file(self.token_file),
         )
 
 
@@ -451,15 +456,14 @@ def main():
     parser.add_argument("--registry-url", default=os.getenv("WM_REGISTRY_URL"))
     parser.add_argument("--api-url", default=os.getenv("WM_API_URL"))
     parser.add_argument("--ca-file", default=os.getenv("WM_CA_FILE"))
-    parser.add_argument("--token-file", default=os.getenv("WM_WEATHER_TOKEN_FILE"))
     parser.add_argument("--key-file", default=os.getenv("WM_OPENWEATHER_KEY_FILE"))
     parser.add_argument("--cities-file", default=os.getenv("WM_CITIES_FILE"))
     parser.add_argument("--simulate", metavar="URL", help="Endpoint local con formato OpenWeather")
     parser.add_argument("--timeout", type=float, default=2.5, help="Tiempo máximo de espera de red")
     parser.add_argument("--no-menu", action="store_true")
     options = parser.parse_args()
-    if not options.token_file or (not options.simulate and not options.key_file):
-        parser.error("Indique el archivo del token de API y, en modo real, el archivo de la clave OpenWeather")
+    if not options.simulate and not options.key_file:
+        parser.error("Indique el archivo de la clave OpenWeather (--key-file)")
     if not 0 < options.timeout < POLL_SECONDS:
         parser.error("El timeout debe ser positivo e inferior a cuatro segundos")
     try:
@@ -467,7 +471,7 @@ def main():
         provider_client = local_client if options.simulate else JsonClient(options.timeout)
         provider = OpenWeather(provider_client, options.key_file, options.simulate)
         registry = Registry(local_client, options.registry_url)
-        api = CentralApi(local_client, options.api_url, options.token_file)
+        api = CentralApi(local_client, options.api_url)
         filename = options.cities_file or state_dir() / "weather_cities.json"
         office = WeatherOffice(provider, registry, api, filename)
     except (OSError, ValueError) as error:

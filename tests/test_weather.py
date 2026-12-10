@@ -206,7 +206,6 @@ class WeatherTests(unittest.TestCase):
         seen = {}
         quick_received = threading.Event()
         slow_received = threading.Event()
-        token = secrets.token_urlsafe(24)
 
         class ApiHandler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -230,9 +229,6 @@ class WeatherTests(unittest.TestCase):
                 ])
 
             def do_PUT(self):
-                if self.headers.get("Authorization") != f"Bearer {token}":
-                    self.reply({"error": "authentication"}, 401)
-                    return
                 station = self.path.rsplit("/", 1)[-1]
                 report = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 seen[station] = report
@@ -245,12 +241,10 @@ class WeatherTests(unittest.TestCase):
         _, api_url = start_server(self, ApiHandler, context)
         with self.assertRaisesRegex(ServiceError, "TLS_ERROR"):
             Registry(JsonClient(0.5), api_url).stations()
-        token_file = self.directory / "weather.token"
-        token_file.write_text(token, encoding="utf-8")
         provider = OpenWeather(JsonClient(2.5), simulated_url=provider_url + "/data/2.5/weather")
         client = JsonClient(1, ca_file)
         registry = Registry(client, api_url)
-        office = self.office(provider, registry, CentralApi(client, api_url, token_file))
+        office = self.office(provider, registry, CentralApi(client, api_url))
         office.set_city("WS-01", "Timeout")
         office.set_city("WS-02", "Lluvia")
         self.assertEqual(registry.stations()["WS-01"]["location"], "Ubicación A")

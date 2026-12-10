@@ -118,8 +118,10 @@ Las lecturas usan `GET /api/logs?after=ID&session=SESION` y no generan eventos
 en esta terminal. Los mensajes de la aplicación también siguen disponibles en
 la salida habitual de Docker.
 
-En el grupo de seguridad de AWS deben estar accesibles 5000/TCP (panel),
-6000/TCP (Monitor-Central) y 9092/TCP (Kafka). Sustituye las IP de ejemplo
+En el grupo de seguridad de AWS deben estar accesibles 5000/TCP (panel, HTTP),
+5443/TCP (API_Central, HTTP), 5444/TCP (WM_Registry, HTTPS), 6000/TCP
+(Monitor-Central, TLS) y 9092/TCP (Kafka, conexión directa sin túnel).
+Sustituye las IP de ejemplo
 por las de tu despliegue.
 
 ```bash

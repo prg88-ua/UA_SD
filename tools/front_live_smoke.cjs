@@ -1,13 +1,12 @@
 // Uso: node tools/front_live_smoke.cjs [--watch-outage] [--revoke]
 const assert = require('node:assert/strict');
-const { createHash, X509Certificate } = require('node:crypto');
-const { readFile, mkdir } = require('node:fs/promises');
-const https = require('node:https');
+const { mkdir } = require('node:fs/promises');
 const { join } = require('node:path');
 const { chromium } = require('playwright');
 
-const front = new URL(process.env.WM_FRONT_URL || 'https://localhost:5000');
-const api = new URL(process.env.WM_PUBLIC_API_URL || 'https://localhost:5443');
+// Front y API_Central se sirven en HTTP (sin certificados ni credenciales de panel).
+const front = new URL(process.env.WM_FRONT_URL || 'http://localhost:5000');
+const api = new URL(process.env.WM_PUBLIC_API_URL || 'http://localhost:5443');
 const chromiumPath = process.env.WM_CHROME;
 const screenshotDir = process.env.WM_FRONT_SCREENSHOTS;
 const stationCount = Number(process.env.WM_FRONT_EXPECT_STATIONS || '2');
@@ -18,26 +17,6 @@ const revoke = process.argv.includes('--revoke');
 const routes = new Set(['/api/stations', '/api/operators', '/api/irrigations', '/api/logs']);
 const secrets = new Set(['token', 'token_digest', 'token_hash', 'credential', 'key', 'key_material',
     'secret', 'enrollment', 'enrollment_secret']);
-
-function peerPin(url, ca) {
-    // Comprobar la cadena y el nombre con la CA de ensayo antes de permitir
-    // específicamente la clave pública de ese certificado en Chromium.
-    return new Promise((resolve, reject) => {
-        const request = https.get(url, { agent: false, ca, timeout: 5000 }, (response) => {
-            try {
-                const certificate = new X509Certificate(response.socket.getPeerCertificate().raw);
-                const spki = certificate.publicKey.export({ type: 'spki', format: 'der' });
-                resolve(createHash('sha256').update(spki).digest('base64'));
-            } catch (error) {
-                reject(error);
-            } finally {
-                response.resume();
-            }
-        });
-        request.on('timeout', () => request.destroy(new Error('Timeout TLS en ' + url.origin)));
-        request.on('error', reject);
-    });
-}
 
 function assertPublicFields(value) {
     if (typeof value === 'string') {
@@ -113,10 +92,8 @@ async function revokeFromPanel(pages) {
     for (const url of [front, api]) {
         assert.ok(['localhost', '127.0.0.1'].includes(url.hostname), 'Usa únicamente el simulacro local');
     }
-    const token = (await readFile(process.env.WM_SMOKE_ADMIN_FILE, 'utf8')).trim();
     const [admin, reader] = pages;
     await admin.locator('#admin-access summary').click();
-    await admin.locator('#admin-password').fill(token);
     await admin.getByRole('button', { name: 'Habilitar controles' }).click();
     admin.once('dialog', (dialog) => dialog.accept());
     const row = admin.locator('#stations-table-body tr').filter({ hasText: 'WS-01' });
@@ -135,18 +112,11 @@ async function revokeFromPanel(pages) {
 }
 
 async function main() {
-    assert.equal(front.protocol, 'https:');
-    assert.equal(api.protocol, 'https:');
+    assert.equal(front.protocol, 'http:');
+    assert.equal(api.protocol, 'http:');
     assert.ok(Number.isInteger(stationCount) && stationCount >= 0);
     assert.ok(Number.isInteger(activeCount) && activeCount >= 0);
-    const caPath = process.env.WM_SMOKE_CA_FILE;
     const args = [];
-    if (caPath) {
-        const ca = await readFile(caPath);
-        const pins = await Promise.all([peerPin(front, ca), peerPin(api, ca)]);
-        args.push('--ignore-certificate-errors-spki-list=' + pins.join(','));
-        console.log('Certificados de Front y API verificados con la CA y su nombre HTTPS.');
-    }
     const browser = await chromium.launch({ executablePath: chromiumPath, args, headless: true });
     try {
         const pages = await Promise.all([browser.newPage(), browser.newPage()]);
@@ -155,7 +125,7 @@ async function main() {
         await pages[1].setViewportSize({ width: 1280, height: 900 });
         const [first, second] = await Promise.all(pages.map(verifyLive));
         assert.deepEqual(first, second, 'El catálogo difiere entre sesiones');
-        console.log('Dos contextos HTTPS independientes: ' + first.join(', '));
+        console.log('Dos contextos independientes: ' + first.join(', '));
         if (revoke) {
             await revokeFromPanel(pages);
         } else if (!watchKey) {

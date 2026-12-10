@@ -18,8 +18,8 @@ $env:WM_CENTRAL_PUBLIC_PORT = "$CentralPort"
 $env:WM_API_PUBLIC_PORT = "$ApiPort"
 $env:WM_REGISTRY_PUBLIC_PORT = "$RegistryPort"
 $env:WM_FRONT_PUBLIC_PORT = "$FrontPort"
-$env:WM_FRONT_ORIGINS = "https://localhost:$FrontPort"
-$env:WM_PUBLIC_API_URL = "https://localhost:$ApiPort"
+$env:WM_FRONT_ORIGINS = "http://localhost:$FrontPort"
+$env:WM_PUBLIC_API_URL = "http://localhost:$ApiPort"
 
 function Invoke-Docker([string[]]$DockerArguments) {
     & docker @DockerArguments
@@ -92,9 +92,9 @@ try {
     Invoke-Docker @('run','-dit','--name',"$Project-weather",'--network',$pc1,
         '--mount',"source=$Project-weather-data,target=/data",
         '--mount',(Mount-Private 'ca.crt' '/run/wm/ca.crt'),
-        '--mount',(Mount-Private 'weather.token' '/run/wm/weather.token'),$env:WM_IMAGE,
-        'python','-m','WM_W.WM_W','--registry-url','https://registry:5444','--api-url','https://api:5443',
-        '--ca-file','/run/wm/ca.crt','--token-file','/run/wm/weather.token',
+        $env:WM_IMAGE,
+        'python','-m','WM_W.WM_W','--registry-url','https://registry:5444','--api-url','http://api:5443',
+        '--ca-file','/run/wm/ca.crt',
         '--simulate',"http://${provider}:8081/data/2.5/weather")
     Invoke-Docker @('ps','--filter',"name=$Project",'--format','{{.Names}} {{.Status}}')
 } finally {

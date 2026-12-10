@@ -1,7 +1,8 @@
 """Crea fuera del contexto Docker material efímero para todo el simulacro.
 
-Genera una CA propia, un certificado de servidor por servicio (Central, Registry,
-API_Central y Front), los secretos Bearer y un secreto de instalación por WS.
+Genera una CA propia, un certificado de servidor para los dos servicios que
+usan TLS (WM_Central en el socket 6000 y WM_Registry en HTTPS), el secreto
+interno entre API_Central y Central, y un secreto de instalación por WS.
 
 Ejemplo para la nube (la IP o DNS de AWS debe ir en --name para que los clientes
 puedan verificar el nombre del servidor):
@@ -79,7 +80,7 @@ def bootstrap(folder, names, stations, days=DEFAULT_DAYS):
     write(folder / "ca.crt", ca.public_bytes(serialization.Encoding.PEM))
     # AKI de los certificados de servicio: «quién me firmó» = SKI de la CA.
     issuer_id = x509.AuthorityKeyIdentifier.from_issuer_public_key(root.public_key())
-    for role in ("central", "registry", "api", "front"):
+    for role in ("central", "registry"):
         key = ec.generate_private_key(ec.SECP256R1())
         cert = (certificate(subject(role), authority, key, now, days)
                 .add_extension(issuer_id, critical=False)
@@ -91,7 +92,7 @@ def bootstrap(folder, names, stations, days=DEFAULT_DAYS):
         write(folder / f"{role}.crt", cert.public_bytes(serialization.Encoding.PEM))
         write(folder / f"{role}.key", key.private_bytes(serialization.Encoding.PEM,
               serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    for role in ("admin", "internal", "weather"):
+    for role in ("internal",):
         write(folder / f"{role}.token", secrets.token_urlsafe(32).encode())
     enrollments = {}
     for ws in stations:

@@ -1,6 +1,6 @@
 # Contrato de Water Management Release 2
 
-Servicios web HTTPS. Los clientes verifican el nombre del servidor y una CA de confianza. Los secretos se pasan desde ficheros privados. La cabecera de autorización usa `Authorization: Bearer VALOR_PRIVADO`.
+WM_Registry se sirve en HTTPS: los clientes verifican el nombre del servidor y una CA de confianza, y el secreto de instalación de cada WS viaja en `Authorization: Bearer VALOR_PRIVADO`. API_Central y el Front se sirven en HTTP y no piden credenciales al cliente. Kafka se publica en la IP de la instancia (puerto 9092).
 
 ## Registry
 
@@ -22,12 +22,12 @@ El secreto de instalación asocia de antemano el cliente con su ID y permite ren
 | `GET /api/stations` | — | Pública. `200` con ubicación, registro, vigencia de token, versión, bloqueo (`blocked`), estado y su motivo legible (`status_detail`), error de cifrado (`security_error` y `security_message`), clima (`weather.error` y `weather.error_message`), operario, caudal y litros. |
 | `GET /api/operators`, `/api/irrigations`, `/api/history`, `/api/weather` | — | Públicas. `200` con listas de operarios, riegos actuales, hasta 200 riegos finales y clima por WS. |
 | `GET /api/logs?after=0`, `/api/events?after=0` | — | Pública. `200` con las últimas entradas y cursor persistente, `400` cursor inválido. |
-| `POST /api/catalog` | `{"operators":[{"id":"FO-01","name":"Operario 1"}],"stations":[{"id":"WS-01","location":"Jardín norte"}]}` | Token de administrador. `200` y recuentos, `400` lote inválido, `401` rechazado. El catálogo no da un alta de seguridad. |
-| `POST /api/stations/WS-01/start` | `{"duration":10}` | Token de administrador. `200` orden evaluada, `400` duración inválida, `401` rechazado, `404` sin WS. El efecto se consulta como riego/evento. |
-| `POST /api/stations/WS-01/{block,activate,revoke}` | `{}` | Token de administrador. `200` operación, `400` acción inválida, `401` rechazado, `404` sin WS, `409` revocación sin registro. `ALL` admite bloqueo, activación e inicio. |
-| `PUT /api/weather/WS-01` | Informe meteorológico | Token de WM_W. `200` aplicado o repetido, `400` datos inválidos, `401` rechazado, `404` sin WS, `409` superado por otro informe. |
+| `POST /api/catalog` | `{"operators":[{"id":"FO-01","name":"Operario 1"}],"stations":[{"id":"WS-01","location":"Jardín norte"}]}` | Sin credencial. `200` y recuentos, `400` lote inválido. El catálogo no da un alta de seguridad. |
+| `POST /api/stations/WS-01/start` | `{"duration":10}` | Sin credencial. `200` orden evaluada, `400` duración inválida, `404` sin WS. El efecto se consulta como riego/evento. |
+| `POST /api/stations/WS-01/{block,activate,revoke}` | `{}` | Sin credencial. `200` operación, `400` acción inválida, `404` sin WS, `409` revocación sin registro. `ALL` admite bloqueo, activación e inicio. |
+| `PUT /api/weather/WS-01` | Informe meteorológico | Sin credencial. `200` aplicado o repetido, `400` datos inválidos, `404` sin WS, `409` superado por otro informe. |
 
-La API devuelve `503` si no puede contactar con Central. El API interno 5001 recibe un Bearer distinto y usa la IP de su cliente HTTPS aportada por API_Central. La API pública ignora cabeceras de origen aportadas por el cliente. El Front público consulta estos recursos y conserva en memoria el último resultado cuando el API no responde.
+La API devuelve `503` si no puede contactar con Central. El API interno 5001 solo acepta peticiones con el secreto interno que conoce API_Central y usa la IP del cliente aportada por API_Central. La API pública ignora cabeceras de origen aportadas por el cliente. El Front público consulta estos recursos y conserva en memoria el último resultado cuando el API no responde.
 
 Informe meteorológico de ejemplo. `sampled_at` y `observed_at` son segundos Unix y deben calcularse al ejecutar la consulta.
 
@@ -43,7 +43,7 @@ Informe meteorológico de ejemplo. `sampled_at` y `observed_at` son segundos Uni
 
 En un error, `observation` puede ser nula o la última observación válida de la ciudad actual. Central conserva la alerta si no recibe datos válidos nuevos. El estado meteorológico queda antiguo tras 12 segundos sin un informe. Cambiar a una ciudad cuyo proveedor falla conserva la decisión previa y el panel puede atribuir la última medida a su ciudad original.
 
-Para ejecutar los ejemplos desde un cliente que verifica HTTPS, usa `python tools/simulacro.py --private RUTA --step registry` o `--step weather`. Los comandos leen la CA y las credenciales desde sus ficheros, comparan los códigos y omiten los secretos de la salida.
+Para ejecutar los ejemplos (Registry por HTTPS con la CA, API_Central por HTTP), usa `python tools/simulacro.py --private RUTA --step registry` o `--step weather`. Los comandos leen la CA y las credenciales desde sus ficheros, comparan los códigos y omiten los secretos de la salida.
 
 ## Sockets y Kafka
 

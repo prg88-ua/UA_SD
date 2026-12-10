@@ -2,12 +2,6 @@
     'use strict';
 
     const apiOrigin = new URL(window.WM_PUBLIC_API_URL);
-    const trustedAdminTransport = (
-        apiOrigin.protocol === 'https:' && location.protocol === 'https:'
-    ) || (
-        ['localhost', '127.0.0.1', '[::1]'].includes(apiOrigin.hostname)
-        && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
-    );
     const statuses = new Map([
         ['AVAILABLE', ['Disponible', 'Disponibles', 'available']],
         ['WATERING', ['Regando', 'Regando', 'watering']],
@@ -18,7 +12,10 @@
     const $ = (id) => document.getElementById(id);
     const timeFormat = new Intl.DateTimeFormat('es-ES', { dateStyle: 'short', timeStyle: 'medium' });
     const numberFormat = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 2 });
-    let adminToken = '';
+    // Modo administración: solo muestra u oculta los botones de órdenes del
+    // panel (regar, bloquear, activar, revocar). No hay credencial: la guía no
+    // la exige y las órdenes las valida Central al recibirlas por API_Central.
+    let adminMode = false;
     let stations = null;
     let figures = '';
     let lastReading = null;
@@ -55,7 +52,7 @@
 
     async function readAPI(path, options = {}) {
         // Solo API_Central recibe estas peticiones. Un fallo de CORS o de red
-        // conserva la última vista y un redirect jamás reenvía la credencial.
+        // conserva la última vista; las redirecciones se rechazan.
         const response = await fetch(new URL(path, apiOrigin), {
             cache: 'no-store',
             credentials: 'omit',
@@ -163,7 +160,7 @@
         if (ws.current_operator) measurements.append(el('span', ws.current_operator, 'id'));
 
         row.append(identity, state, registration, weatherCell(ws.weather), measurements);
-        if (adminToken) {
+        if (adminMode) {
             const actions = el('td');
             const toolbar = el('div', '', 'toolbar');
             if (ws.status === 'AVAILABLE') toolbar.append(stationActionButton(ws, 'start', 'Regar', 'blue'));
@@ -192,7 +189,7 @@
         if (!rows.length) {
             const row = el('tr');
             const cell = el('td', 'No hay estaciones en el catálogo.');
-            cell.colSpan = adminToken ? 6 : 5;
+            cell.colSpan = adminMode ? 6 : 5;
             row.append(cell);
             rows.push(row);
         }
@@ -221,10 +218,10 @@
     }
 
     function syncAdmin() {
-        $('global-actions').hidden = !adminToken;
-        $('actions-heading').hidden = !adminToken;
-        $('admin-clear').hidden = !adminToken;
-        $('admin-form').hidden = Boolean(adminToken);
+        $('global-actions').hidden = !adminMode;
+        $('actions-heading').hidden = !adminMode;
+        $('admin-clear').hidden = !adminMode;
+        $('admin-enable').hidden = adminMode;
         document.querySelectorAll('[data-action]').forEach((button) => {
             button.disabled = !apiOnline || sending;
         });
@@ -262,12 +259,9 @@
             }
         } catch {
             apiOnline = false;
-            // Sin ninguna lectura, la causa típica en la nube es que este
-            // navegador aún no confía en el certificado propio de API_Central.
             const label = lastReading
                 ? 'API_Central inaccesible · Datos antiguos de ' + timestamp(lastReading) + ' · Reintentando…'
-                : 'API_Central inaccesible · Esperando la primera lectura… Si es la primera vez en este '
-                    + 'navegador, abre ' + new URL('/health', apiOrigin) + ' y acepta su certificado.';
+                : 'API_Central inaccesible · Esperando la primera lectura de ' + apiOrigin.origin + '…';
             notice('api-status', label, lastReading ? 'stale' : 'error');
         } finally {
             reading = false;
@@ -281,37 +275,26 @@
         setTimeout(pollState, 1000);
     }
 
-    function clearAdmin() {
-        adminToken = '';
-        $('admin-password').value = '';
+    function setAdmin(enabled) {
+        adminMode = enabled;
         syncAdmin();
         renderStations();
     }
 
-    $('admin-form').addEventListener('submit', (event) => {
-        event.preventDefault();
+    $('admin-enable').addEventListener('click', () => {
+        // Cada pestaña decide si muestra los controles; el resto de vistas
+        // abiertas del panel siguen siendo de solo lectura.
+        setAdmin(true);
         $('action-status').hidden = false;
-        const input = $('admin-password');
-        const value = input.value.trim();
-        input.value = '';
-        if (!trustedAdminTransport || !value) {
-            notice('action-status', 'La administración requiere HTTPS en el Front y en API_Central.', 'error');
-            return;
-        }
-        // La API valida cada orden. La clave vive en esta pestaña hasta salir o cerrar el modo.
-        adminToken = value;
         notice('action-status', 'Controles habilitados en esta pestaña.', 'ok');
-        syncAdmin();
-        renderStations();
     });
     $('admin-clear').addEventListener('click', () => {
-        clearAdmin();
+        setAdmin(false);
         $('action-status').hidden = true;
     });
-    window.addEventListener('pagehide', clearAdmin);
 
     async function stationAction(target, action) {
-        if (!apiOnline || !adminToken || sending) return;
+        if (!apiOnline || !adminMode || sending) return;
         let body = {};
         if (action === 'start') {
             const answer = prompt('Duración del riego en segundos:', '10');
@@ -331,23 +314,15 @@
         try {
             await readAPI('/api/stations/' + encodeURIComponent(target) + '/' + action, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: 'Bearer ' + adminToken,
-                },
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body),
             });
             notice('action-status', 'Orden recibida por Central para ' + target + '.', 'ok');
             await refreshState();
         } catch (error) {
-            if ([401, 403].includes(error.status)) {
-                clearAdmin();
-                notice('action-status', 'API_Central ha rechazado la credencial.', 'error');
-            } else {
-                const label = error.status ? 'Orden rechazada (HTTP ' + error.status + ').'
-                    : 'No se pudo confirmar la orden. Comprueba el estado antes de repetirla.';
-                notice('action-status', label, 'error');
-            }
+            const label = error.status ? 'Orden rechazada (HTTP ' + error.status + ').'
+                : 'No se pudo confirmar la orden. Comprueba el estado antes de repetirla.';
+            notice('action-status', label, 'error');
         } finally {
             sending = false;
             syncAdmin();

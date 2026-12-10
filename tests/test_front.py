@@ -54,7 +54,6 @@ class FrontContractTests(unittest.TestCase):
 BROWSER = r"""
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { randomBytes } = require('node:crypto');
 const { mkdir } = require('node:fs/promises');
 const http = require('node:http');
 const { once } = require('node:events');
@@ -62,7 +61,6 @@ const { join } = require('node:path');
 const { chromium } = require('playwright');
 
 const [python, browserPath, captureDir] = process.argv.slice(1);
-const token = randomBytes(32).toString('hex');
 let stage = 0;
 let revocations = 0;
 const now = Date.now() / 1000;
@@ -88,7 +86,7 @@ function stations() {
 const api = http.createServer((request, response) => {
     const headers = {
         'Access-Control-Allow-Origin': request.headers.origin ?? '*',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+        'Access-Control-Allow-Headers': 'Content-Type',
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
         'Content-Type': 'application/json',
     };
@@ -99,7 +97,6 @@ const api = http.createServer((request, response) => {
     const route = request.url.split('?')[0];
     if (request.method === 'OPTIONS') return send(204, null);
     if (request.method === 'POST' && route === '/api/stations/WS-01/revoke') {
-        if (request.headers.authorization !== 'Bearer ' + token) return send(401, {});
         revocations++;
         return send(200, { ok: true });
     }
@@ -171,7 +168,6 @@ async function main() {
             await checkText(page, '#irrigations', 'ensayo-front-01');
             await checkText(page, '#logs-output', '127.0.0.1');
             assert.equal(await page.getByRole('button', { name: 'Revocar clave' }).count(), 0);
-            assert.ok(!(await page.content()).includes(token));
         }));
         if (captureDir) {
             await mkdir(captureDir, { recursive: true });
@@ -192,27 +188,22 @@ async function main() {
             await checkText(page, '#stations-table-body', 'HTTP_429');
             await checkText(page, '#stations-table-body', 'Clima sin actualizar');
         }));
-        const unauthorized = await fetch(apiOrigin + '/api/stations/WS-01/revoke', { method: 'POST' });
-        assert.equal(unauthorized.status, 401);
         assert.equal(revocations, 0);
         const [admin, publicView] = pages;
         await admin.getByText('Administración', { exact: true }).click();
-        await admin.getByLabel('Credencial de administración').fill(token);
         await admin.getByRole('button', { name: 'Habilitar controles' }).click();
-        assert.equal(await admin.locator('#admin-password').inputValue(), '');
         admin.once('dialog', (dialog) => dialog.accept());
         await admin.getByRole('row').filter({ hasText: 'WS-01' })
             .getByRole('button', { name: 'Revocar clave' }).click();
         await checkText(publicView, '#stations-table-body', 'Clave revocada');
         assert.equal(await publicView.getByRole('button', { name: 'Revocar clave' }).count(), 0);
         assert.equal(revocations, 1);
-        assert.ok(!(await admin.content()).includes(token));
         await admin.getByRole('button', { name: 'Cerrar administración' }).click();
         assert.equal(await admin.getByRole('button', { name: 'Revocar clave' }).count(), 0);
         if (captureDir) {
             await publicView.screenshot({ path: join(captureDir, 'panel-contrato-recuperado.png'), fullPage: true });
         }
-        console.log('2 sesiones aisladas: lectura, caída TCP, recuperación y acción protegida del contrato simulado.');
+        console.log('2 sesiones aisladas: lectura, caída TCP, recuperación y acción del panel en el contrato simulado.');
     } finally {
         if (browser) await browser.close();
         front.kill();

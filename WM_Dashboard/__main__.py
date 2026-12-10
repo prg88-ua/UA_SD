@@ -1,4 +1,9 @@
-"""Servidor del Front. Entrega la interfaz y la URL pública de API_Central."""
+"""Servidor del Front. Entrega la interfaz y la URL pública de API_Central.
+
+En el despliegue se sirve en HTTP: el panel solo muestra el estado que publica
+API_Central y la guía no exige cifrado en este tramo. Si se indican
+--cert-file y --key-file, el mismo servidor puede servir HTTPS.
+"""
 import argparse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -77,7 +82,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default=os.getenv("WM_FRONT_BIND", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=os.getenv("WM_FRONT_PORT", "5000"))
-    parser.add_argument("--api-url", default=os.getenv("WM_PUBLIC_API_URL", "https://localhost:5443"))
+    parser.add_argument("--api-url", default=os.getenv("WM_PUBLIC_API_URL", "http://localhost:5443"))
     parser.add_argument("--cert-file", default=os.getenv("WM_FRONT_CERT_FILE"))
     parser.add_argument("--key-file", default=os.getenv("WM_FRONT_KEY_FILE"))
     args = parser.parse_args()

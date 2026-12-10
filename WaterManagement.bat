@@ -74,6 +74,10 @@ function Read-Config {
         foreach ($key in @($script:Config.Keys)) {
             if ($null -ne $saved.PSObject.Properties[$key]) { $script:Config[$key] = $saved.$key }
         }
+        # Preferencias guardadas por versiones anteriores del lanzador: API_Central
+        # ya no usa HTTPS y Kafka ya no va por tunel SSH (host.docker.internal).
+        if ($script:Config.ApiUrl -match '^https://') { $script:Config.ApiUrl = 'http://' + $script:Config.ApiUrl.Substring(8) }
+        if ($script:Config.KafkaHost -eq 'host.docker.internal') { $script:Config.KafkaHost = $script:Config.AwsHost }
         if ($saved.PSObject.Properties['StationsJson'] -and $saved.StationsJson) {
             $stations = $saved.StationsJson | ConvertFrom-Json
             foreach ($entry in $stations.PSObject.Properties) {
@@ -182,15 +186,15 @@ function Set-Config {
     $kafkaHost = (Read-Host "Host Kafka accesible desde Docker [$kafkaDefault]").Trim()
     if (!$kafkaHost) { $kafkaHost = $kafkaDefault }
     if ($kafkaHost -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*$') { throw 'Host Kafka invalido.' }
-    $apiDefault = if ($script:Config.ApiUrl) { $script:Config.ApiUrl } else { "https://${awsAddress}:5443" }
+    $apiDefault = if ($script:Config.ApiUrl) { $script:Config.ApiUrl } else { "http://${awsAddress}:5443" }
     $registryDefault = if ($script:Config.RegistryUrl) { $script:Config.RegistryUrl } else { "https://${awsAddress}:5444" }
-    $api = (Read-Host "URL HTTPS de API_Central [$apiDefault]").Trim()
+    $api = (Read-Host "URL de API_Central [$apiDefault]").Trim()
     $registry = (Read-Host "URL HTTPS de Registry [$registryDefault]").Trim()
     if (!$api) { $api = $apiDefault }
     if (!$registry) { $registry = $registryDefault }
-    foreach ($address in @($api, $registry)) {
-        if ($address -notmatch '^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?$') { throw 'Usa una URL HTTPS con puerto opcional.' }
-    }
+    # API_Central se sirve en HTTP; WM_Registry exige HTTPS (canal seguro de la guia).
+    if ($api -notmatch '^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?$') { throw 'Usa una URL http(s):// de API_Central con puerto opcional.' }
+    if ($registry -notmatch '^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?$') { throw 'Usa una URL HTTPS de Registry con puerto opcional.' }
     $private = (Read-Host "Carpeta privada de este PC [$($script:Config.PrivateDir)]").Trim()
     if (!$private) { $private = $script:Config.PrivateDir }
     if (!(Test-Path -LiteralPath $private -PathType Container)) { throw 'Carpeta privada no encontrada.' }
@@ -222,9 +226,8 @@ function Invoke-Central {
     param([string]$Path, [object]$Body = $null)
     $url = $script:Config.ApiUrl + $Path
     if ($null -ne $Body) {
-        $token = [IO.File]::ReadAllText((Get-PrivateFile 'admin.token')).Trim()
         $json = $Body | ConvertTo-Json -Depth 8 -Compress
-        return Invoke-RestMethod -Uri $url -Method Post -Headers @{Authorization="Bearer $token"} -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 10
+        return Invoke-RestMethod -Uri $url -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 10
     }
     return Invoke-RestMethod -Uri $url -TimeoutSec 10
 }
@@ -632,7 +635,7 @@ function Start-Launcher {
                     '8' { Clear-Local }
                     '9' { Ensure-Image }
                     'C' { Set-Config }
-                    'P' { Start-Process ('https://{0}:{1}' -f $script:Config.AwsHost, $script:Config.WebPort) | Out-Null }
+                    'P' { Start-Process ('http://{0}:{1}' -f $script:Config.AwsHost, $script:Config.WebPort) | Out-Null }
                     'W' { Start-Weather }
                     '0' {
                         if ((Read-Host 'Cerrar componentes con CLEAN antes de salir? [s/N]').Trim().ToLowerInvariant() -eq 's') { Clear-Local }
@@ -661,11 +664,10 @@ function Start-Weather {
             '--label', "wm.launcher=$script:Owner",
             '--mount', 'source=wm-lab-weather-data,target=/data',
             '--mount', "type=bind,source=$(Get-PrivateFile 'ca.crt'),target=/run/wm/ca.crt,readonly",
-            '--mount', "type=bind,source=$(Get-PrivateFile 'weather.token'),target=/run/wm/weather.token,readonly",
             '--mount', "type=bind,source=$(Get-PrivateFile 'openweather.key'),target=/run/wm/openweather.key,readonly",
             $script:Image, 'python', '-m', 'WM_W.WM_W', '--registry-url', $script:Config.RegistryUrl,
             '--api-url', $script:Config.ApiUrl, '--ca-file', '/run/wm/ca.crt',
-            '--token-file', '/run/wm/weather.token', '--key-file', '/run/wm/openweather.key') | Out-Null
+            '--key-file', '/run/wm/openweather.key') | Out-Null
     }
     if ($null -eq $current -or !$current.State.Running) { Invoke-Docker -Arguments @('start', $name) | Out-Null }
     Open-Console $name 'weather'
