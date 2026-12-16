@@ -1,4 +1,4 @@
-"""CENTRAL: sockets para monitores, Kafka para riegos y panel web."""
+"""Núcleo único de riego. El API y el panel se ejecutan por separado."""
 import argparse
 import json
 import os
@@ -8,26 +8,29 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from flask import Flask, jsonify, request, send_from_directory
 
 from WM_Central.database import connection, init_db
 from WM_Central.logs import CentralLogs
 
-from wm_common import (
-    LineReader, field, open_bus, publish, send_line, socket_error_message,
-)
+from WM_Central.station_security import StationSecurity
+from WM_Central.weather import WeatherState
+from wm_common import broker_reachable, field, open_bus, publish
+from wm_messages import label, request_denied, station_unreachable, weather_error
+from wm_security import CipherWriter, SecurityError, open_envelope, tls_server
 
 
-class Central:
+class Central(StationSecurity, WeatherState):
     def __init__(self):
         self.logs = CentralLogs()
         self.lock = threading.RLock()
         self.ready = threading.Event()
         self.monitors = {}
+        self.cipher = CipherWriter()
+        self.weather_stale = {}
         self.recovering = True
         with connection() as conn:
             self.stations = {
@@ -41,12 +44,23 @@ class Central:
             ws["current_operator"] = run["operator"] if run else None
             ws["current_flow"] = 0
             self.save(ws)
+        # Un ACTIVE Release 1 puede venir de una válvula que ya se cerró.
+        # Conservamos su última medida, sin emitir otro START al migrar.
+        with connection():
+            for identity, run in list(self.active.items()):
+                if "key_version" not in run:
+                    self.finish(identity, "MIGRACION_RELEASE1_ULTIMA_MEDIDA")
         self.log("[CENTRAL] Estado recuperado. Esperando conexiones de las estaciones.")
 
-    def log(self, message, level="INFO"):
+    def log(self, message, level="INFO", **context):
         """El mismo evento se conserva para el panel y sigue saliendo en Docker."""
-        entry = self.logs.append(message, level)
-        print(entry["message"], flush=True)
+        self.logs.append(message, level, **context)
+        # En la terminal se añade quién, desde dónde y qué acción (lo mismo que
+        # guarda la auditoría): un «TOKEN_CADUCADO» suelto no decía qué WS falló.
+        who = " · ".join(str(context[key]) for key in ("actor", "origin", "action", "result")
+                         if context.get(key))
+        prefix = f"[{level}] " if level != "INFO" else ""
+        print(f"{prefix}{message}" + (f" [{who}]" if who else ""), flush=True)
 
     def restore_requests(self):
         """La memoria es una caché; SQLite conserva la verdad tras una caída."""
@@ -55,11 +69,13 @@ class Central:
         with connection() as conn:
             rows = conn.execute("SELECT status,payload FROM requests").fetchall()
             for row in conn.execute("SELECT * FROM watering_stations"):
+                self.stations.setdefault(row["id"], dict(live=False, health=None, seen=0))
                 self.stations[row["id"]].update(dict(row))
         for row in rows:
             run = json.loads(row["payload"])
             if row["status"] == "ACTIVE":
                 run["last_event"] = time.monotonic()
+                run.pop("last_dispatch", None)
                 self.active[run["ws"]] = run
             elif row["status"] in ("FINAL", "PROVISIONAL"):
                 self.remember_result(run)
@@ -85,35 +101,63 @@ class Central:
         return (row["status"], json.loads(row["payload"])) if row else None
 
     def status(self, ws):
+        return self.status_with_reason(ws)[0]
+
+    def status_with_reason(self, ws):
+        """Estado de la WS y el motivo legible que se muestra en Central, Front y FO.
+
+        Un único árbol de decisión devuelve las dos cosas: así el motivo que
+        lee el profesor nunca puede contradecir al estado que decide Central.
+        """
+        registration = self.registration(ws["id"])
+        if registration.get("revoked"):
+            return "OUT_OF_SERVICE", "clave revocada; el Monitor debe autenticarse de nuevo desde su menú"
+        if registration.get("registered") and not self.valid_registration(registration):
+            return "OUT_OF_SERVICE", "token caducado; el Monitor debe renovarlo en WM_Registry"
+        if not registration.get("registered"):
+            return "OFFLINE", "sin alta en WM_Registry"
+        if (registration.get("session_key") is None
+                or registration.get("token_hash") != ws.get("session_token_hash")
+                or registration.get("key_version") != ws.get("session_version")):
+            return "OFFLINE", "Monitor sin autenticar con la clave vigente"
         if not ws["live"] or time.monotonic() - ws["seen"] > 5:
-            return "OFFLINE"
+            return "OFFLINE", "sin latidos del Monitor"
 
         if ws["health"] is None:
-            return "OFFLINE"
+            return "OFFLINE", "esperando el primer latido del Monitor"
 
+        if ws["health"] == "KEY_ERROR":
+            return "OUT_OF_SERVICE", "mensajes no comprensibles (la clave del Engine no coincide)"
         if ws["health"] != "OK":
-            return "LEAK"
+            # El Monitor envía KO tanto si el Engine pulsa avería como si no
+            # responde (p. ej. al arrancar, antes de que el Engine se conecte).
+            return "LEAK", "el Monitor informa de una avería: fuga en el Engine o Engine sin respuesta"
 
         if ws["blocked"]:
-            return "OUT_OF_SERVICE"
+            return "OUT_OF_SERVICE", "bloqueada desde Central; usa Activar para restaurarla"
 
         run = self.active.get(ws["id"])
+        if self.weather_for(ws["id"])["alert"]:
+            if not (run and run["started"]):
+                return "OUT_OF_SERVICE", "alerta meteorológica (helada o lluvia)"
+            # Guía: el riego en curso termina con normalidad y después la WS
+            # pasa a fuera de servicio.
+            return "WATERING", "alerta meteorológica: termina el riego en curso y después queda fuera de servicio"
 
-        return "WATERING" if run and run["started"] else "AVAILABLE"
+        return ("WATERING" if run and run["started"] else "AVAILABLE"), None
 
     def save(self, ws):
         previous_status = ws.get("status")
-        ws["status"] = self.status(ws)
+        ws["status"], reason = self.status_with_reason(ws)
 
         with connection() as conn:
             conn.execute("""
                 UPDATE watering_stations
-                SET location=?, status=?, current_flow=?,
+                SET status=?, current_flow=?,
                     accumulated_volume=?, current_operator=?,
                     last_health_check=?, blocked=?, last_request_id=?
                 WHERE id=?
             """, (
-                ws["location"],
                 ws["status"],
                 ws["current_flow"],
                 ws["accumulated_volume"],
@@ -130,20 +174,46 @@ class Central:
         # evita llenar la terminal de OK repetidos y de medidas idénticas.
         if previous_status != ws["status"]:
             level = "WARNING" if ws["status"] in ("LEAK", "OFFLINE") else "INFO"
-            self.log(f"[ESTADO] {ws['id']}: {previous_status} -> {ws['status']}", level)
+            # Texto legible y motivo («Disponible -> Fuera de servicio · alerta
+            # meteorológica»). Las averías tienen su propia acción en la auditoría;
+            # FUGA queda reservada al riego que termina por fuga (ver finalize).
+            self.log(f"[ESTADO] {ws['id']}: {label(previous_status)} -> {label(ws['status'])}"
+                     + (f" · {reason}" if reason else ""), level,
+                     actor=ws["id"], origin=ws.get("origin", "local"),
+                     action="AVERIA" if ws["status"] == "LEAK" else "ESTADO")
 
     def snapshot(self):
         with self.lock, connection():
+            self.station_metadata()
             keys = (
                 "id", "location", "status", "current_flow",
                 "accumulated_volume", "current_operator",
             )
 
-            return [
-                dict((k, ws[k]) for k in keys)
-                | {"status": self.status(ws)}
-                for ws in self.stations.values()
-            ]
+            result = []
+            for ws in self.stations.values():
+                registration = self.registration(ws["id"])
+                status, reason = self.status_with_reason(ws)
+                security = ("CLAVE_ENGINE_INCORRECTA" if ws["health"] == "KEY_ERROR"
+                            else ws.get("security_error"))
+                weather = self.weather_for(ws["id"])
+                # Los códigos se mantienen (contrato y pruebas). Los *_message y
+                # status_detail son el texto que el Front muestra tal cual: así
+                # el panel y la terminal de Central dicen exactamente lo mismo.
+                weather["error_message"] = weather_error(weather.get("error"), weather.get("source"))
+                result.append({k: ws[k] for k in keys} | dict(
+                    status=status, status_detail=reason, blocked=bool(ws["blocked"]),
+                    registered=bool(registration.get("registered")),
+                    token_valid=self.valid_registration(registration),
+                    token_expires_at=registration.get("token_expires_at"),
+                    key_version=registration.get("key_version", 0),
+                    revoked=bool(registration.get("revoked")),
+                    active=status in ("AVAILABLE", "WATERING"),
+                    last_health_check=ws["last_health_check"],
+                    security_error=security,
+                    security_message=station_unreachable(ws["id"], security) if security else None,
+                    weather=weather))
+            return result
 
     def register_catalog(self, payload):
         """Da de alta identidades sin modificar un riego ni una fila existente.
@@ -216,6 +286,11 @@ class Central:
 
     def emit(self, topic, message):
         # Outbox persistente: si caemos antes de publicar, se enviará al reiniciar.
+        if topic == "ws_orders":
+            reg = self.registration(message["ws"])
+            if not reg.get("session_key") or not self.valid_registration(reg):
+                return
+            message = dict(message, _version=reg["key_version"])
         with connection() as conn:
             conn.execute("INSERT INTO central_outbox(topic,payload) VALUES (?,?)",
                          (topic, json.dumps(message)))
@@ -241,7 +316,7 @@ class Central:
                 ON CONFLICT(request_id) DO UPDATE
                 SET end_time=excluded.end_time,total_volume=excluded.total_volume
             """, (run["id"], ws_id, run["operator"], run.get("start_time"),
-                  datetime.now().isoformat(), run["volume"]))
+                  datetime.now(timezone.utc).isoformat(), run["volume"]))
         self.remember_result(result)
         ws = self.stations[ws_id]
         # Un END antiguo nunca modifica las medidas de otra sesión.
@@ -251,7 +326,11 @@ class Central:
             self.save(ws)
         self.reply(result, "END", volume=run["volume"], elapsed=run["elapsed"],
                    reason=reason, final=not provisional, updated_at=result["updated_at"])
-        self.log(f"[FIN] {ws_id}: {reason}, {run['volume']:.2f} L")
+        # Guía (auditoría): las fugas se distinguen del resto de finales de riego.
+        self.log(f"[FIN] {ws_id}: {reason}, {run['volume']:.2f} L",
+                 "WARNING" if reason == "FUGA" else "INFO",
+                 actor=ws_id, origin=ws.get("origin", "desconocido"),
+                 action="FUGA" if reason == "FUGA" else "FIN_RIEGO", result=reason)
 
     def finish(self, ws_id, reason):
         with self.lock, connection():
@@ -265,15 +344,21 @@ class Central:
             self.emit("ws_orders", dict(type="STOP", id=run["id"],
                                        ws=ws_id, reason=reason))
 
-    def handle_request(self, message):
+    def handle_request(self, message, *, station_origin=False, admin=False):
         with self.lock, connection():
-            if not all(field(message.get(k)) for k in ("id", "operator")):
+            identity, operator = message.get("id"), message.get("operator")
+            if (not isinstance(identity, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", identity)
+                    or not field(operator) or len(operator) > 40):
                 return
             with connection() as conn:
                 operator_ok = conn.execute("SELECT 1 FROM operators WHERE id=?",
                                            (message["operator"],)).fetchone()
-            if message["operator"] != "CENTRAL" and not operator_ok:
-                self.reply(message, "DENIED", reason="OPERARIO_NO_REGISTRADO")
+            if not (admin and message["operator"] == "CENTRAL") and not operator_ok:
+                self.reply(message, "DENIED", reason="OPERARIO_NO_REGISTRADO",
+                           detail=request_denied("OPERARIO_NO_REGISTRADO"))
+                self.log(f"Operario {operator} no registrado: solicitud denegada", "WARNING", actor=operator,
+                         origin=f"declarado por FO: {str(message.get('origin') or 'desconocido')[:80]}",
+                         action="SOLICITUD", result="DENEGADA")
                 return
             if message.get("type") == "LIST":
                 op = message["operator"]
@@ -298,7 +383,7 @@ class Central:
                 if run["operator"] != message["operator"] or run["ws"] != message["ws"]:
                     self.reply(message, "DENIED", reason="ID_PETICION_REUTILIZADO")
                 elif status == "DENIED":
-                    self.reply(run, "DENIED", reason=run["reason"])
+                    self.reply(run, "DENIED", reason=run["reason"], detail=run.get("detail"))
                 elif status in ("FINAL", "PROVISIONAL"):
                     self.reply(run, "END", volume=run["volume"], elapsed=run["elapsed"],
                                reason=run["reason"], final=run.get("final", True),
@@ -309,31 +394,60 @@ class Central:
                 return
             ws_id = message["ws"]
             duration = message.get("duration")
+            self.station_metadata()
             ws = self.stations.get(ws_id)
+            origin = (ws.get("origin", "desconocido") if station_origin and ws
+                      else str(message.get("origin") or "desconocido")[:80])
+            if not station_origin and not admin:
+                origin = f"declarado por FO: {origin}"
             reason = None
             # Los PCs pueden tener horas distintas. La fecha es informativa;
             # la identidad persistente de la petición evita ejecutar duplicados.
             if type(duration) is not int or not 1 <= duration <= 3600:
                 reason = "DURACION_INVALIDA"
+            elif not self.ready.is_set():
+                reason = "CENTRAL_NO_DISPONIBLE"
             elif ws is None:
                 reason = "ESTACION_NO_EXISTE"
-            elif self.status(ws) != "AVAILABLE" or ws_id in self.active:
+            elif (self.status(ws) != "AVAILABLE" or ws_id in self.active
+                  or self.weather_for(ws_id)["alert"]):
                 reason = "ESTACION_NO_DISPONIBLE"
             if reason:
-                result = dict(message, reason=reason, timestamp=time.time(), updated_at=time.time())
+                detail = request_denied(reason, ws_id)
+                if reason == "ESTACION_NO_DISPONIBLE":
+                    # Guía: «WS X no disponible. WS fuera de servicio.» Se añade
+                    # el motivo concreto (clima, bloqueo, clave...) del estado.
+                    status, why = self.status_with_reason(ws)
+                    if ws_id in self.active:
+                        detail = f"{ws_id} no disponible. Ya tiene un riego en curso o pendiente de confirmar."
+                    else:
+                        phrase = {"OFFLINE": "WS desconectada", "LEAK": "WS averiada"}.get(
+                            status, "WS fuera de servicio")
+                        detail = f"{ws_id} no disponible. {phrase}" + (f": {why}." if why else ".")
+                # El detalle legible viaja junto al código: el FO lo imprime
+                # y una repetición del mismo ID recibe la misma explicación.
+                result = dict(message, reason=reason, detail=detail,
+                              timestamp=time.time(), updated_at=time.time())
                 self.store_request(result, "DENIED")
-                self.reply(message, "DENIED", reason=reason)
-                self.log(f"[DENEGADA] {message['operator']} -> {ws_id}: {reason}", "WARNING")
+                self.reply(message, "DENIED", reason=reason, detail=detail)
+                self.log(f"Solicitud denegada: {detail}", "WARNING",
+                         actor=ws_id if station_origin else message["operator"],
+                         origin=origin, action="SOLICITUD", result="DENEGADA")
                 return
-            run = dict(message, started=False, volume=0.0, elapsed=0.0,
-                       last_event=time.monotonic(), start_time=datetime.now().isoformat())
+            # Copiar campos del pedido, sin almacenar propiedades arbitrarias de Kafka.
+            run = dict(type="REQUEST", id=message["id"], operator=message["operator"], ws=ws_id,
+                       duration=duration, started=False, volume=0.0, elapsed=0.0,
+                       last_event=time.monotonic(), start_time=datetime.now(timezone.utc).isoformat(),
+                       key_version=self.registration(ws_id)["key_version"])
             self.active[ws_id] = run
             ws.update(accumulated_volume=0, current_operator=message["operator"],
                       last_request_id=run["id"])
             self.save(ws)
             self.reply(run, "PENDING", reason="ESPERANDO_CONFIRMACION_ENGINE")
             self.emit("ws_orders", dict(run, type="START"))
-            self.log(f"[SOLICITUD] {message['operator']} -> {ws_id}, {duration} s, ID {run['id']}")
+            self.log(f"[SOLICITUD] {message['operator']} -> {ws_id}, {duration} s, ID {run['id']}",
+                     actor=ws_id if station_origin else message["operator"], origin=origin,
+                     action="SOLICITUD")
 
     def handle_event(self, message):
         with self.lock, connection():
@@ -342,6 +456,8 @@ class Central:
                 return
             previous = self.load_request(request_id)
             if previous and previous[0] in ("FINAL", "DENIED"):
+                if message.get("type") == "END" and previous[1].get("ws") == ws_id:
+                    self.emit("ws_orders", dict(type="END_ACK", id=request_id, ws=ws_id))
                 return  # Evento duplicado de una transacción ya cerrada.
             active = self.active.get(ws_id)
             run = active if active and active["id"] == request_id else None
@@ -354,6 +470,8 @@ class Central:
                 run = previous[1]
             ws = self.stations[ws_id]
             if kind == "STARTED":
+                if run["started"]:
+                    return
                 run.update(started=True, last_event=time.monotonic())
                 self.save(ws)
                 self.reply(run, "ACK", reason="RIEGO_INICIADO")
@@ -368,15 +486,22 @@ class Central:
                     if active and active["id"] == request_id:
                         self.active.pop(ws_id)
                     if message.get("reason") == "FUGA" and ws.get("last_request_id") == request_id:
+                        # Kafka puede adelantar al latido que aún dice OK.
+                        # Sostener la alarma hasta ver el KO o vencer el
+                        # desfase de los dos saltos Monitor–Engine–Central.
+                        if ws.get("monitor_health") != "KO":
+                            ws["leak_pending_until"] = time.monotonic() + 3
                         ws["health"] = "KO"
                     self.finalize(run, message.get("reason", "COMPLETADO"))
+                    self.emit("ws_orders", dict(type="END_ACK", id=request_id, ws=ws_id))
                 else:
                     ws.update(accumulated_volume=volume, current_flow=flow)
                     self.save(ws)
                     self.reply(run, "UPDATE", volume=volume, elapsed=elapsed, flow=flow)
 
-    def admin(self, action, target, duration=10):
+    def admin(self, action, target, duration=10, *, actor="PANEL", origin="local"):
         with self.lock, connection():
+            self.station_metadata()
             ids = (
                 list(self.stations)
                 if target == "ALL"
@@ -385,6 +510,10 @@ class Central:
 
             if any(i not in self.stations for i in ids):
                 return {"error": "ESTACION_NO_EXISTE"}, 404
+            if action == "revoke":
+                if target == "ALL":
+                    return {"error": "REVOCACION_INDIVIDUAL"}, 400
+                return self.revoke(target, actor, origin)
 
             if action == "start":
                 if (
@@ -401,7 +530,8 @@ class Central:
                         "ws": ws_id,
                         "duration": duration,
                         "submitted_at": time.time(),
-                    })
+                        "origin": origin,
+                    }, admin=True)
 
             elif action in ("block", "activate"):
                 for ws_id in ids:
@@ -416,132 +546,25 @@ class Central:
             else:
                 return {"error": "ACCION_INVALIDA"}, 400
 
-            self.log(f"[PANEL] Acción {action} sobre {target}")
+            self.log(f"[PANEL] Acción {action} sobre {target}", actor=actor, origin=origin,
+                     action=f"PANEL_{action.upper()}")
             return {"status": "OK"}, 200
-
-    def client(self, sock):
-        ws_id = None
-        reader = LineReader(sock)
-
-        try:
-            while True:
-                try:
-                    line = reader.read(timeout=6)
-                except socket.timeout:
-                    break
-
-                parts = line.split("#")
-
-                with self.lock, connection():
-                    if (
-                        len(parts) == 3
-                        and parts[0] == "REGISTRO"
-                        and ws_id is None
-                        and field(parts[1])
-                        and field(parts[2])
-                    ):
-                        candidate, location = parts[1:]
-
-                        if candidate in self.monitors:
-                            send_line(
-                                sock,
-                                "STATUS#ERROR#DUPLICATE_STATION",
-                            )
-                            continue
-
-                        with connection() as conn:
-                            row = conn.execute(
-                                "SELECT * FROM watering_stations WHERE id=?",
-                                (candidate,),
-                            ).fetchone()
-
-                        if not row:
-                            send_line(sock, "STATUS#ERROR#STATION_NOT_REGISTERED")
-                            continue
-
-                        ws_id = candidate
-
-                        ws = self.stations.setdefault(ws_id, dict(row))
-
-                        ws.update(
-                            location=location,
-                            live=True,
-                            health=None,
-                            seen=time.monotonic(),
-                        )
-
-                        self.monitors[ws_id] = sock
-                        self.save(ws)
-                        send_line(sock, "STATUS#OK#REGISTERED")
-                        self.log(f"[MONITOR] {ws_id} conectado y registrado")
-
-                    elif (
-                        len(parts) == 3
-                        and parts[0] == "HEALTH"
-                        and parts[1] == ws_id
-                        and ws_id is not None
-                        and parts[2] in ("OK", "KO")
-                    ):
-                        ws = self.stations[ws_id]
-
-                        ws.update(
-                            health=parts[2],
-                            seen=time.monotonic(),
-                            last_health_check=datetime.now().isoformat(),
-                        )
-
-                        if parts[2] == "KO":
-                            self.stop_order(ws_id, "FUGA")
-
-                        # Un bloqueo no impide renovar el ultimo latido.
-                        self.save(ws)
-                        send_line(sock, "STATUS#OK#HEALTH_RECEIVED")
-
-                    else:
-                        send_line(sock, "STATUS#ERROR#INVALID_MESSAGE")
-
-        except (OSError, ConnectionError, ValueError) as error:
-            message = socket_error_message(error) or str(error)
-            self.log(f"[SOCKET] {message}", "ERROR")
-
-        finally:
-            with self.lock, connection():
-                if ws_id and self.monitors.get(ws_id) is sock:
-                    self.monitors.pop(ws_id)
-                    ws = self.stations[ws_id]
-                    ws["live"] = False
-
-                    self.stop_order(ws_id, "DESCONECTADA")
-                    self.finish(ws_id, "DESCONECTADA_ULTIMA_MEDIDA")
-                    self.save(ws)
-
-            sock.close()
-
-    def sockets(self, port):
-        with socket.socket() as server:
-            server.setsockopt(
-                socket.SOL_SOCKET, socket.SO_REUSEADDR, 1
-            )
-            server.bind(("0.0.0.0", port))
-            server.listen()
-
-            self.log(f"[SOCKET] Escuchando en {port}")
-
-            while True:
-                sock, _ = server.accept()
-
-                threading.Thread(
-                    target=self.client,
-                    args=(sock,),
-                    daemon=True,
-                ).start()
 
     def watchdog(self):
         while True:
             time.sleep(0.5)
 
             with self.lock, connection():
+                self.station_metadata()
                 for ws_id, ws in list(self.stations.items()):
+                    weather = self.weather_for(ws_id)
+                    was_stale = self.weather_stale.get(ws_id, False)
+                    if weather["sampled_at"] and weather["stale"] and not was_stale:
+                        self.log(f"{ws_id}: imposible acceder al clima. WM_W lleva más de 12 s sin "
+                                 "enviar datos; se mantiene la última decisión meteorológica.", "WARNING",
+                                 actor="WM_W", origin="Central", action="CLIMA_ANTIGUO",
+                                 result="ERROR")
+                    self.weather_stale[ws_id] = weather["stale"]
                     if (
                         ws["live"]
                         and time.monotonic() - ws["seen"] > 5
@@ -562,7 +585,7 @@ class Central:
                         self.save(ws)
 
                 for ws_id, run in list(self.active.items()):
-                    if self.recovering:
+                    if self.recovering or not self.ready.is_set():
                         continue
                     limit = 6 if run["started"] else 12
 
@@ -583,40 +606,110 @@ class Central:
         with connection() as conn:
             rows = conn.execute("SELECT * FROM central_outbox ORDER BY id LIMIT 50").fetchall()
         for row in rows:
-            publish(producer, row["topic"], json.loads(row["payload"]))
+            topic, message = row["topic"], json.loads(row["payload"])
+            if topic == "ws_orders":
+                with self.lock:
+                    wire = self.protect_order(message)
+            else:
+                wire = message
+            if wire is not None:
+                publish(producer, topic, wire)
             # La caída entre ACK y DELETE implica un duplicado, nunca una pérdida.
             with connection() as conn:
                 conn.execute("DELETE FROM central_outbox WHERE id=?", (row["id"],))
 
+    def protect_order(self, message):
+        station = message.get("ws")
+        version = message.get("_version")
+        # Las filas Release 1 o de una clave retirada se consumen sin publicar.
+        if not isinstance(station, str) or version is None:
+            return None
+        reg = self.registration(station)
+        if version != reg.get("key_version") or not reg.get("session_key") or not self.valid_registration(reg):
+            return None
+        if message["type"] == "START":
+            run = self.active.get(station)
+            if (not run or run["id"] != message["id"] or run["started"] or run["key_version"] != version
+                    or not self.ready.is_set() or self.status(self.stations[station]) != "AVAILABLE"):
+                return None
+        if message["type"] == "WEATHER_HOLD" and message.get("hold") != self.weather_for(station)["alert"]:
+            return None
+        payload = {k: v for k, v in message.items() if not k.startswith("_")}
+        return self.cipher.seal(station, version, reg["session_key"], "ws_orders", payload)
+
     def process_record(self, record):
         """Confirmar el efecto y el offset en la MISMA transacción SQLite."""
         with self.lock, connection() as conn:
+            previous = conn.execute(
+                "SELECT next_offset FROM kafka_offsets WHERE topic=? AND partition_id=?",
+                (record.topic, record.partition)).fetchone()
+            if previous and record.offset < previous[0]:
+                return
+            identity = None
             try:
                 message = json.loads(record.value.decode("utf-8"))
                 if not isinstance(message, dict):
                     raise ValueError("Se esperaba un objeto JSON")
-                if message.get("type") in ("REQUEST", "LIST"):
+                if record.topic == "fo_requests" and message.get("type") in ("REQUEST", "LIST"):
                     self.handle_request(message)
+                elif record.topic == "ws_events":
+                    identity = message.get("ws")
+                    if not isinstance(identity, str) or identity not in self.stations:
+                        raise SecurityError("Estación desconocida")
+                    reg = self.registration(identity)
+                    if not self.valid_registration(reg) or not reg.get("session_key"):
+                        raise SecurityError("Registro o clave inválido")
+                    message = open_envelope(message, identity, reg["key_version"],
+                                            reg["session_key"], "ws_events")
+                    if message.get("ws") != identity:
+                        raise SecurityError("Identidad del evento distinta")
+                    if message.get("type") == "MANUAL_REQUEST":
+                        self.handle_request(dict(message, type="REQUEST"), station_origin=True)
+                    elif message.get("type") in ("STARTED", "TELEMETRY", "END"):
+                        self.handle_event(message)
+                    else:
+                        raise SecurityError("Evento de estación desconocido")
+                    if self.stations[identity].pop("security_error", None):
+                        # Mensaje de restauración (guía): las claves vuelven a coincidir.
+                        self.log(f"Comunicación con {identity} restablecida: sus mensajes vuelven a "
+                                 "descifrarse.", actor=identity,
+                                 origin=self.stations[identity].get("origin", "desconocido"),
+                                 action="CIFRADO_WS", result="RECUPERADO")
                 else:
-                    self.handle_event(message)
-            except (UnicodeError, ValueError, TypeError, KeyError) as error:
-                self.log(f"[MENSAJE INVALIDO] {error}", "WARNING")
+                    raise ValueError("Tipo de mensaje incompatible con el topic")
+            except (UnicodeError, ValueError, TypeError, KeyError, OverflowError):
+                station = self.stations.get(identity, {}) if isinstance(identity, str) else {}
+                if station and self.valid_registration(self.registration(identity)):
+                    station["security_error"] = "MENSAJE_WS_NO_AUTENTICADO"
+                # Guía: «Imposible conectar con WS X. Mensajes no comprensibles.»
+                text = (station_unreachable(identity, "MENSAJE_WS_NO_AUTENTICADO")
+                        if station else f"Mensaje inválido en {record.topic} (origen no identificado).")
+                self.log(text, "WARNING",
+                         actor=station.get("id", "desconocido"),
+                         origin=station.get("origin", "Kafka, origen no verificado"),
+                         action="MENSAJE_INVALIDO", result="DENEGADO")
             conn.execute("""
                 INSERT INTO kafka_offsets VALUES (?,?,?)
-                ON CONFLICT(topic,partition_id) DO UPDATE SET next_offset=excluded.next_offset
+                ON CONFLICT(topic,partition_id) DO UPDATE
+                SET next_offset=MAX(next_offset,excluded.next_offset)
             """, (record.topic, record.partition, record.offset+1))
 
     def kafka(self, broker):
         while True:
             producer, consumer = open_bus(broker, ("fo_requests", "ws_events"), self.offsets())
-            targets = consumer.end_offsets(consumer.assignment())
-            with connection() as conn:
-                for partition in consumer.assignment():
-                    conn.execute("INSERT OR IGNORE INTO kafka_offsets VALUES (?,?,?)",
-                                 (partition.topic, partition.partition, consumer.position(partition)))
             self.recovering = True
             try:
+                targets = consumer.end_offsets(consumer.assignment())
+                with connection() as conn:
+                    for partition in consumer.assignment():
+                        conn.execute("INSERT OR IGNORE INTO kafka_offsets VALUES (?,?,?)",
+                                     (partition.topic, partition.partition, consumer.position(partition)))
+                next_probe = 0.0
                 while True:
+                    if time.monotonic() >= next_probe:
+                        if not broker_reachable(broker):
+                            raise ConnectionError("Broker Kafka no disponible")
+                        next_probe = time.monotonic() + 2
                     for batch in consumer.poll(timeout_ms=200).values():
                         for record in batch:
                             self.process_record(record)
@@ -629,6 +722,7 @@ class Central:
                         self.ready.set()
                     self.flush_outbox(producer)
             except Exception as error:
+                self.ready.clear()
                 self.log(f"[KAFKA] Reconectando: {error}", "ERROR")
                 # Si falló una escritura, descartar también su caché en memoria.
                 with self.lock:
@@ -636,81 +730,35 @@ class Central:
             finally:
                 self.ready.clear()
                 consumer.close()
-                producer.close()
-
-
-def create_app(central):
-    """Separar HTTP del arranque permite probar las altas sin Docker ni Kafka."""
-    app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
-    dashboard = Path(__file__).resolve().parents[1] / "WM_Dashboard"
-
-    @app.get("/")
-    @app.get("/index.html")
-    def index():
-        return send_from_directory(dashboard, "index.html")
-
-    @app.get("/health")
-    def health():
-        ready = central.ready.is_set()
-        return jsonify({"kafka": ready}), 200 if ready else 503
-
-    @app.get("/api/stations")
-    def stations():
-        return jsonify(central.snapshot())
-
-    @app.get("/api/logs")
-    def logs():
-        try:
-            after = int(request.args.get("after", "0"))
-            if after < 0:
-                raise ValueError
-        except ValueError:
-            return jsonify({"error": "El cursor de logs debe ser un entero no negativo"}), 400
-        response = jsonify(central.logs.read(after, request.args.get("session")))
-        response.headers["Cache-Control"] = "no-store"
-        return response
-
-    @app.post("/api/catalog")
-    def catalog():
-        try:
-            return jsonify(central.register_catalog(request.get_json(silent=True)))
-        except ValueError as error:
-            return jsonify({"error": str(error)}), 400
-
-    @app.post("/api/stations/<ws_id>/<action>")
-    def action(ws_id, action):
-        body = request.get_json(silent=True) or {}
-
-        result, code = central.admin(
-            action, ws_id, body.get("duration", 10)
-        )
-
-        return jsonify(result), code
-
-    return app
+                producer.close(timeout=3)
 
 
 def main():
+    from WM_Central.internal_api import create_app
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket-port", type=int, required=True)
     parser.add_argument("--kafka-broker", required=True)
+    parser.add_argument("--internal-port", type=int, default=int(os.getenv("WM_INTERNAL_PORT", "5001")))
+    parser.add_argument("--tls-cert", default=os.getenv("WM_CENTRAL_CERT_FILE"), required=not os.getenv("WM_CENTRAL_CERT_FILE"))
+    parser.add_argument("--tls-key", default=os.getenv("WM_CENTRAL_KEY_FILE"), required=not os.getenv("WM_CENTRAL_KEY_FILE"))
     args = parser.parse_args()
     # En despliegues nuevos el BAT da de alta las identidades que se abran.
     # Activar el demo es opcional; las identidades y el historial existentes
     # siempre se conservan, incluso cuando WM_SEED_DEMO está desactivado.
     seed_demo = os.environ.get("WM_SEED_DEMO", "0").strip().lower() in ("1", "true", "yes")
+    tls = tls_server(args.tls_cert, args.tls_key)
     init_db(seed_demo=seed_demo)
     central = Central()
     for target, values in (
         (central.kafka, (args.kafka_broker,)),
-        (central.sockets, (args.socket_port,)),
+        (central.sockets, (args.socket_port, tls)),
         (central.watchdog, ()),
     ):
         threading.Thread(target=target, args=values, daemon=True).start()
     create_app(central).run(
         host="0.0.0.0",
-        port=5000,
+        port=args.internal_port,
         debug=False,
         use_reloader=False,
     )

@@ -76,8 +76,9 @@ class LineReader:
         return line.decode("utf-8")
 
 
-def open_bus(broker, topics, offsets=None):
+def open_bus(broker, topics, offsets=None, *, startup_timeout=None):
     """Reintenta el arranque y cierra conexiones creadas a medias."""
+    deadline = None if startup_timeout is None else time.monotonic() + startup_timeout
     while True:
         producer = consumer = admin = None
 
@@ -106,6 +107,7 @@ def open_bus(broker, topics, offsets=None):
                 bootstrap_servers=broker,
                 enable_auto_commit=False,
                 group_id=None,
+                request_timeout_ms=16000,
             )
 
             partitions = []
@@ -144,8 +146,22 @@ def open_bus(broker, topics, offsets=None):
                         client.close()
                     except Exception:
                         pass
-
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"Kafka no disponible en {broker}") from error
             time.sleep(3)
+
+
+def broker_reachable(brokers):
+    """Detecta la caída aun cuando no haya ningún mensaje que enviar."""
+    for endpoint in brokers.split(","):
+        host, separator, port = endpoint.strip().rpartition(":")
+        try:
+            with socket.create_connection((host.strip("[]") if separator else port,
+                                           int(port) if separator else 9092), timeout=0.7):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def publish(producer, topic, message):

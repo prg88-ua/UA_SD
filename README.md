@@ -1,113 +1,67 @@
-## Guía de Despliegue Paso a Paso
+# Water Management Network — Release 2
 
-Este apartado describe la secuencia exacta de despliegue para poner en marcha el escenario completo distribuido (**Cloud en AWS** + **PC Laboratorio 1** + **PC Laboratorio 2**).
+**Autores:** Pau Sempere Martínez y Pablo Riquelme Gutiérrez (Grupo 40 I2-ADE)  
+**Asignatura:** Sistemas Distribuidos · Curso 2026/2027
 
----
+Red distribuida de supervisión y control de riego en tiempo real desplegada de forma mixta (**Cloud en AWS EC2 + 2 PCs en el laboratorio con Docker**).
 
-### 1. Despliegue de la Parte Cloud en AWS (WM_Central + Kafka + SQLite)
-
-En la instancia EC2 de AWS se deben abrir en el **Security Group** los siguientes puertos TCP entrantes:
-* `5000`: Cuadro de mandos web (HTTP REST / Dashboard).
-* `6000`: Canal de sockets TCP para registro y latidos de los Monitores (`WM_WS_M`).
-* `9092`: Broker de Apache Kafka para eventos y telemetría externa.
-
-Dentro de la máquina virtual en AWS, se clona el repositorio, se exporta la IP pública de la instancia y se levantan los contenedores en segundo plano.
-
-Para actualizar el código o desplegar cambios:
-
-```bash
-# 1. Descargar la versión más reciente del repositorio
-git pull --ff-only
-
-# 2. Reconstruir la imagen y aplicar los cambios
-sudo docker compose up -d --build
-
-# 3. Comprobar el estado de los contenedores y los logs de la Central
-sudo docker compose ps
-sudo docker compose logs --tail=50 central
-```
-
-> **Nota:** Si la instancia EC2 se apaga y se vuelve a iniciar, su IP pública cambiará. En ese caso, basta con editar el archivo `.env` (`nano .env`), actualizar la variable con la nueva IP pública y reiniciar los contenedores con `sudo docker compose up -d`.
-
-Con esto quedan en ejecución permanente el bróker de Kafka y `WM_Central`. El cuadro de mandos es accesible desde cualquier navegador en:  
-`http://<IP_PUBLICA_AWS>:5000`
+### Componentes principales
+- **Cloud (AWS EC2):** `WM_Central` (núcleo, TLS `:6000` y API interna `:5001`), `WM_Registry` (alta/baja/renovación por HTTPS `:5444`), `API_Central` (API REST HTTP pública `:5443`), `WM_Dashboard` (Front web HTTP `:5000`), **Apache Kafka** (`:9092`, con `ws_orders`/`ws_events` cifrados con AES-256-GCM) y **SQLite** (modo WAL + auditoría).
+- **PC Laboratorio 1 (perfil `fo`):** `WM_FO` (operarios de campo) y `WM_W` (oficina meteorológica con OpenWeather cada 4 s).
+- **PC Laboratorio 2 (perfil `ws`):** `WM_WS_M` (Monitor) y `WM_WS_E` (Engine / electroválvula).
 
 ---
 
-### 2. Despliegue en los PCs del Laboratorio con WaterManagement.bat
+## 1. Levantar la parte Cloud en AWS
 
-En ambos ordenadores del laboratorio únicamente se requiere tener descargada la carpeta del proyecto y tener **Docker Desktop iniciado** (no requiere instalar Python ni ningún IDE en Windows).
+1. **Abrir puertos TCP entrantes en el Security Group:** `22` (SSH), `5000` (Front), `5443` (`API_Central`), `5444` (`WM_Registry`), `6000` (`WM_Central` TLS) y `9092` (Kafka).
+2. **Generar certificados y secretos** (fuera del repositorio) y copiar los del servidor a `/home/ubuntu/wm-private` en AWS:
+   ```powershell
+   python tools/bootstrap_demo.py C:\wm-ca --name <IP_PUBLICA_AWS> --days 120
+   ```
+3. **Clonar, configurar `.env` y arrancar en la EC2:**
+   ```bash
+   git clone https://github.com/prg88-ua/UA_SD.git
+   cd UA_SD && git checkout develop && cp .env.example .env
+   ```
+   Asegurar en `.env`: `WM_BIND=0.0.0.0`, `WM_PRIVATE_DIR=/home/ubuntu/wm-private`, `KAFKA_PUBLIC_HOST=<IP_PUBLICA_AWS>`, `WM_PUBLIC_API_URL=http://<IP_PUBLICA_AWS>:5443` y `WM_FRONT_ORIGINS=http://<IP_PUBLICA_AWS>:5000`.
+   ```bash
+   sudo docker compose up -d --build
+   sudo docker compose ps
+   ```
 
-#### Paso 1 — Puesto de Estaciones de Riego (PC Laboratorio 1)
-
-1. **Obtener el código**:
-   * Si es la primera vez:
-     ```bash
-     git clone https://github.com/prg88-ua/UA_SD.git
-     cd UA_SD
-     ```
-   * Si ya está descargado y solo se requiere actualizar:
-     ```bash
-     git pull https://github.com/prg88-ua/UA_SD.git
-     ```
-2. Ejecutar `WaterManagement.bat` haciendo doble clic.
-3. Seleccionar el perfil `ws` e introducir la **IP pública de AWS** (los puertos por defecto son `5000`, `6000`, `9092`).
-4. Elegir la opción `1 (Abrir varias)` e indicar el número de estaciones a lanzar (por ejemplo, `2` para crear `WS-01` y `WS-02`). Se construirá automáticamente la imagen Docker si no existe.
-5. Confirmar o personalizar la ubicación de cada estación (ej. *Parque Central* y *Jardines del Rio*). El lanzador dará de alta las estaciones en Central y abrirá automáticamente dos ventanas de consola por estación: una para el Monitor (`WM_WS_M`) y otra para el Engine (`WM_WS_E`).
-
-#### Paso 2 — Puesto de Operarios de Campo (PC Laboratorio 2)
-
-1. **Obtener el código**:
-   * Si es la primera vez:
-     ```bash
-     git clone https://github.com/prg88-ua/UA_SD.git
-     cd UA_SD
-     ```
-   * Si ya está descargado y solo se requiere actualizar:
-     ```bash
-     git pull https://github.com/prg88-ua/UA_SD.git
-     ```
-2. Ejecutar `WaterManagement.bat` haciendo doble clic.
-3. Seleccionar el perfil `fo` e introducir la misma **IP pública de AWS**.
-4. Elegir la opción `1 (Abrir varias)` e indicar la cantidad de operarios a instanciar (por ejemplo, `2` para lanzar `FO-01` y `FO-02`).
-5. En la solicitud «*Archivo de riegos (Enter para menu manual)*»:
-   * Escribir `peticiones.txt` para que los operarios ejecuten automáticamente el lote de pruebas programado.
-   * O pulsar `Enter` para controlar las solicitudes interactivamente desde el menú manual.
-
-#### Paso 3 — Operaciones durante la corrección desde el menú del BAT
-
-* **Escalabilidad en vivo**: La opción `1 (Abrir varias)` o la opción `2 (Añadir una)` permiten añadir nuevas estaciones u operarios en cualquier momento sin detener las instancias en marcha.
-* **Simulación de caídas (Crash) y recuperación**: Puede cerrarse cualquier módulo con `Ctrl+C` en su ventana o mediante la opción `7 (Simular caída)` del lanzador (permitiendo tirar solo el Monitor, solo el Engine o la estación completa). Para reanudar la instancia caída preservando su volumen de datos y litros acumulados, se usa la opción `3 (Crear/recuperar ID)`.
-* **Reinicio de numeración**: En la opción `C (Configurar)`, el lanzador permite limpiar los contenedores locales y reiniciar el contador de IDs para comenzar de nuevo desde `01`.
+Panel web disponible en `http://<IP_PUBLICA_AWS>:5000`.
 
 ---
 
-### 3. Comandos equivalentes por consola (Docker CLI manual)
+## 2. Uso de `WaterManagement.bat` en el laboratorio
 
-Si se desea prescindir del lanzador interactivo `.bat`, es posible ejecutar cualquier componente directamente desde la línea de comandos tras construir la imagen base común con:
+Solo requiere **Docker Desktop** (contenedores Linux) y Windows PowerShell (sin Python ni IDE).
 
-```bash
-docker build -t water-management:local .
-```
+### Carpeta privada `C:\wm-private`
+- **PC 1 (`fo`):** `ca.crt` y `openweather.key`.
+- **PC 2 (`ws`):** `ca.crt` y `WS-01.token`, `WS-02.token`, etc.
 
-#### Lanzar Monitor de WS-01:
-```bash
-docker run -it --rm --name monitor-ws01 --network host water-management:local \
-  python WM_WS/WM_WS_M/WM_WS_M.py --central-host <IP_AWS> --central-port 6000 \
-  --monitor-port 7001 --ws-id WS-01 --location "Parque_Central"
-```
+### Arrancar el escenario
+Abrir **`WaterManagement.bat`** con doble clic dentro de la carpeta del proyecto e introducir el perfil (`fo` en PC 1, `ws` en PC 2), la IP pública de AWS y la ruta `C:\wm-private`:
 
-#### Lanzar Engine de WS-01 (con volumen persistente para litros acumulados):
-```bash
-docker run -it --rm --name engine-ws01 --network host \
-  --mount source=wm-engine-ws01,target=/data water-management:local \
-  python WM_WS/WM_WS_E/WM_WS_E.py --monitor-host 127.0.0.1 --monitor-port 7001 \
-  --kafka-broker <IP_AWS>:9092
-```
+- **PC 1 (perfil `fo`):**
+  - `W` → arranca `WM_W` (meteorología) y abre su consola.
+  - `1` / `2` → da de alta y lanza operarios (`WM_FO`), con menú manual o lote `peticiones.txt`.
+- **PC 2 (perfil `ws`):**
+  - `1` / `2` → lanza estaciones nuevas (`WM_WS_M` + `WM_WS_E`) con registro automático en `WM_Registry`.
+  - `3` → crea una estación concreta o recupera una caída conservando sus volúmenes.
+- **Utilidades comunes:** `4` abrir terminales, `5` ver estado, `6` cierre ordenado, `7` simular caída abrupta (`docker kill`), `8` CLEAN (borra contenedores pero conserva volúmenes), `9` preparar imagen, `C` reconfigurar, `P` abrir el panel web.
 
-#### Lanzar Operario FO-01 (con volumen persistente para recuperación de solicitudes):
-```bash
-docker run -it --rm --name wm-fo-01 \
-  --mount source=wm-lab-fo-FO-01-data,target=/data water-management:local \
-  python WM_FO/WM_FO.py --kafka-broker <IP_AWS>:9092 --id-operario FO-01
-```
+---
+
+## 3. Teclas y menús de cada consola
+
+- **Monitor (`WM_WS_M`):**
+  - `a` = alta en `WM_Registry` · `b` = baja · `n` = renovar token · `t` = reautenticar tras revocación · `e` = estado · `s` = salir.
+- **Engine (`WM_WS_E`):**
+  - `k` = simular avería/fuga · `r` = reparar · `m` = riego manual · `p` = parar riego · `c` = cambiar clave local (simula discrepancia) · `v` = restaurar clave correcta · `s` = salir.
+- **Clima (`WM_W`):**
+  - `l` = listar estaciones y ciudades · `c` = cambiar ciudad en caliente · `s` = salir.
+- **Operario (`WM_FO`):**
+  - `1` = listar estaciones y recuperar servicio pendiente · `2` = riego manual · `3` = ejecutar archivo de lotes (`peticiones.txt`, pausa de 4 s entre peticiones) · `4` = salir.
