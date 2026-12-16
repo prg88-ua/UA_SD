@@ -2,153 +2,126 @@
 
 ## Registro de Consultas y Diseño de Arquitectura
 
-### 1. Control de versiones y base de datos (`.gitignore`)
-* **Contexto:** Configuración del repositorio para evitar versionar datos volátiles y el archivo de base de datos local.
+### 1. Análisis de la Release 2 y evolución desde la Release 1 (`contracts/release2.md`)
+* **Contexto:** Comprensión de los nuevos módulos exigidos en la Release 2 (API REST, meteorología y seguridad) y planificación de cómo integrarlos sobre la base existente sin romper la funcionalidad de la Release 1.
 * **Prompts:**
-  1. > *"como puedo configurar el .gitignore para que no se suba la base de datos sqlite al repo pero se mantenga la estructura?"*
+  1. > *"nos han pasado ya el enunciado de la release 2 de watermanagement con seguridad, api rest, openweather, registry y front separado. explicame como encajan todos los modulos nuevos con lo que ya teniamos de la release 1 sin tocar codigo todavia"*
+  2. > *"como nos repartimos los nuevos modulos (WM_Registry, API_Central, WM_Dashboard, WM_W y el cifrado entre central y ws) para trabajar los dos en paralelo por github sin pisarnos?"*
 
-### 2. Diseño de control centralizado y requisitos (`WM_Central.py` / `contrato.md`)
-* **Contexto:** Análisis de los requisitos del enunciado respecto al control administrativo del riego desde la central frente a las peticiones de los operarios.
+### 2. Estructura del repositorio y protección de secretos (`.gitignore` / `.env.example`)
+* **Contexto:** Organización de las nuevas carpetas del proyecto exigidas por la guía de corrección y configuración para evitar subir claves privadas, certificados generados (`.wm-private/`) o la API key de OpenWeather a GitHub.
 * **Prompts:**
-  1. > *"estaba mirando la guia de evaluacion, no era un requisito que desde la central se pudiera ordenar el arranque y parada del riego ademas de los operarios? como encaja eso con lo que tenemos?"*
-  2. > *"que tiene mas sentido hacer? se pueden dejar las dos formas (ordenes desde central y peticiones de operarios por kafka) sin que se pisen en la base de datos?"*
+  1. > *"en la guia de correccion pone que las claves de cifrado no pueden estar en el codigo y que la api key de openweather se pasa por archivo o menu. como organizamos las carpetas nuevas, `.env.example` y el `.gitignore` para no subir nunca `.wm-private`, las claves privadas, los certificados ni la api key al repo?"*
 
-### 3. API Flask y Dashboard en tiempo real (`WM_Central.py` / `index.html`)
-* **Contexto:** Depuración de rutas en el servidor web Flask y personalización de las acciones de control en la interfaz.
+### 3. Diseño del módulo `WM_Registry` y su API REST (`WM_Registry/__main__.py`)
+* **Contexto:** Definición de los endpoints REST para alta (`POST /stations`), consulta (`GET /stations`), renovación de token (`POST /stations/<id>/token`) y baja (`DELETE /stations/<id>`), asegurando autenticación por credencial de instalación (`Bearer`) y consumo desde el Monitor o Postman.
 * **Prompts:**
-  1. > *"al entrar a http://localhost:5000/ me sale 404 not found, como tenemos que enlazar flask para que sirva bien el index.html del dashboard y las rutas de la api?"*
-  2. > *"en la web se me queda en 'esperando conexion con central...', que esta fallando en las llamadas entre el frontend y los endpoints?"*
-  3. > *"no quiero botones globales arriba en el panel, prefiero que los botones de accion salgan fila por fila segun el estado de cada estacion, y que si esta desconectada no deje hacer nada. me explicas como plantear esa logica en el js sin tocarme el archivo?"*
+  1. > *"para el modulo `WM_Registry/__main__.py` que endpoints rest tiene mas sentido montar (GET, POST, DELETE) para dar de alta una ws con su id y localizacion, renovar su token, darla de baja y poder probarlo tambien desde postman?"*
+  2. > *"si una ws intenta conectarse a central sin haberse dado de alta antes en el registry o con una credencial de instalacion invalida, como verificamos eso con `station_registrations` en sqlite para devolver 401/404 y denegarle el acceso?"*
 
-### 4. Monitor como puente persistente (`WM_WS_M.py`)
-* **Contexto:** Diseño y arquitectura multihilo del Monitor para actuar como cliente de Central y servidor del Engine.
+### 4. Generación de certificados y canal seguro HTTPS/TLS (`tools/bootstrap_demo.py` / `wm_security.py`)
+* **Contexto:** Protección del canal de registro (`WM_Registry` en puerto `5444`) y de sockets (`WM_Central` en puerto `6000`) generando la CA y los certificados autofirmados con la librería `cryptography` de Python, haciendo el handshake TLS en el hilo propio de cada conexión (`serve_tls`) y validando la CA en los clientes `urllib.request`.
 * **Prompts:**
-  1. > *"el monitor que tenemos ahora solo manda el registro y cierra conexion. explicame como estructurarlo para que mantenga la conexion viva con central, abra un puerto para el engine y gestione los ping/pong y el health sin quedarse bloqueado"*
-  2. > *"no me modifiques los archivos que lo quiero programar yo, solo dime que hilos y locks me hacen falta en WM_WS_M.py para coordinar el estado entre central y el engine"*
+  1. > *"en vez de pelearnos con openssl en windows, como podemos hacer un script `tools/bootstrap_demo.py` con la libreria `cryptography` de python que genere nuestra CA, los certificados autofirmados (`central.crt`, `registry.crt`) y los secretos iniciales en `.wm-private/`?"*
+  2. > *"al conectar por https con `urllib.request` al registry me falla la verificacion del certificado autofirmado. como configuramos `ssl.create_default_context(cafile=...)` y `NoRedirect` en `wm_security.py` para validar nuestra CA y no filtrar nunca el token en redirecciones?"*
+  3. > *"si envolvemos directamente el socket de escucha de flask con `ssl_context`, un cliente lento nos bloquea `accept()`. como hacemos `serve_tls` en `wm_security.py` para hacer el `wrap_socket` dentro del hilo de cada peticion con timeout?"*
 
-### 5. Metodología y plan de pruebas del Monitor (`prueba_engine.py`)
-* **Contexto:** Verificación del comportamiento del Monitor y transiciones de estado antes de disponer del Engine final.
+### 5. Emisión, resumen y caducidad de tokens en `WM_Registry` (`WM_Registry/__main__.py` / `wm_security.py`)
+* **Contexto:** Generación de tokens caducables (`secrets.token_urlsafe(32)`) con TTL configurable (`WM_TOKEN_TTL`), almacenando únicamente su hash SHA-256 (`token_digest`) en SQLite y enviando `Cache-Control: no-store`.
 * **Prompts:**
-  1. > *"como puedo comprobar que el monitor funciona bien paso a paso y que central detecta los cambios de estado (available, leak, offline) si todavia no tengo hecho el engine?"*
+  1. > *"para el token caducable que devuelve WM_Registry al monitor, es mejor guardar el token tal cual en sqlite o generar un `secrets.token_urlsafe(32)`, devolverlo una sola vez y guardar solo su hash sha256 con `token_expires_at` para validarlo en central con `hmac.compare_digest`?"*
 
-### 6. Simulación de electroválvula y control en el Engine (`WM_WS-E.py`)
-* **Contexto:** Implementación de la lógica del Engine con cálculo de caudal, consumo de órdenes Kafka y menú interactivo.
+### 6. Menú interactivo de registro y autenticación en el Monitor (`WM_WS/WM_WS_M/WM_WS_M.py`)
+* **Contexto:** Incorporación de un menú en tiempo de ejecución en `WM_WS_M` para gestionar el alta/baja en `WM_Registry`, la autenticación en `WM_Central` y la renovación de claves sin reiniciar el proceso.
 * **Prompts:**
-  1. > *"ahora quiero hacer el engine. explicame como organizarlo para que se conecte al monitor, reciba su id, responda a los pings y a la vez escuche las ordenes start y stop desde el topic ws_orders de kafka"*
-  2. > *"como hacemos la simulacion de la electrovalvula para ir calculando el caudal cada segundo, y como cortamos el riego al instante si pulso la 'k' para simular una fuga?"*
+  1. > *"en la release 1 el monitor arrancaba y se conectaba directo a central. ahora tiene que tener un menu para registrarse en el registry, darse de baja o volver a autenticarse en central si nos revocan las claves. como metemos ese menu sin bloquear los hilos del heartbeat con el engine y el socket con central?"*
 
-### 7. Diagnóstico del entorno y broker Kafka (`docker-compose.yml`)
-* **Contexto:** Resolución de fallos de conexión al inicializar los clientes Kafka.
+### 7. Autenticación por sockets seguros TLS entre `WM_WS_M` y `WM_Central` (`WM_Central/station_security.py` / `WM_WS_M.py`)
+* **Contexto:** Actualización del servidor y cliente de sockets TCP (puerto `6000`) de la Release 1 para envolver las conexiones con TLS 1.2+ y autenticar a cada estación con su token antes de entregarle la clave simétrica.
 * **Prompts:**
-  1. > *"me da este error al arrancar: `[KAFKA] Esperando a broker localhost:9092... (KafkaTimeoutError: Unable to bootstrap from ['localhost:9092'])`, creo que es porque no tengo encendido el docker o hay algo mas?"*
+  1. > *"como envolvemos el servidor de sockets concurrente que ya teniamos en WM_Central (puerto 6000) con el modulo `ssl` de python (`TLSv1_2` minimo) para que el intercambio del token y la clave simetrica con WM_WS_M vaya cifrado?"*
+  2. > *"no me modifiques los archivos, solo explicame el flujo paso a paso desde que el monitor manda el token por socket seguro hasta que central (`station_security.py`) lo valida contra sqlite, genera la clave simetrica unica para esa ws y se la devuelve"*
 
-### 8. Integración de la aplicación de operario (`WM-FO.py`)
-* **Contexto:** Pruebas de integración de extremo a extremo de todo el flujo distribuido.
+### 8. Selección del algoritmo y cifrado simétrico por estación (`wm_security.py` / `WM_Central.py` / `WM_WS_E.py`)
+* **Contexto:** Implementación del cifrado simétrico autenticado único por WS (`AESGCM` de 256 bits) en el módulo compartido `wm_security.py` para los mensajes intercambiados por Kafka y sockets, justificando técnicamente el algoritmo elegido para la memoria.
 * **Prompts:**
-  1. > *"ya tengo central, monitor y engine funcionando. como puedo probar ahora el operario para verlo todo junto desde que pide el riego hasta que termina?"*
+  1. > *"para el cifrado simetrico entre central y cada ws (por kafka y sockets) que algoritmo nos conviene mas en python: AES-256-GCM o Fernet? dame los pros y contras de cada uno para justificar bien la eleccion en la memoria"*
+  2. > *"como organizamos el modulo comun `wm_security.py` con `AESGCM` para cifrar y descifrar los payloads json con una clave de 32 bytes distinta por cada ws, y como le pasa el monitor esa clave al engine sin escribirla en el codigo?"*
 
-### 9. Auditoría del proyecto y reparto de responsabilidades
-* **Contexto:** Verificación del cumplimiento de la rúbrica y revisión de tareas pendientes.
+### 9. Gestión de errores de descifrado y desincronización de claves (`WM_Central/station_security.py` / `WM_WS_E.py`)
+* **Contexto:** Captura controlada de `InvalidTag` cuando la clave simétrica difiere en uno de los extremos (simulación de alteración o MITM), mostrando los avisos exigidos y recuperando la comunicación al restaurar la clave.
 * **Prompts:**
-  1. > *"revisa que nos faltaria por hacer en el proyecto segun el pdf para dejarlo listo"*
-  2. > *"y de la parte de despliegue y pruebas finales que nos queda exactamente por hacer?"*
+  1. > *"en la rubrica pone que si cambiamos la clave simetrica en uno de los extremos tiene que salir un aviso tipo 'Mensajes no comprensibles' en central, dashboard y engine, y recuperarse cuando vuelva a coincidir. como capturamos el `InvalidTag` en AES-GCM para no tirar abajo el consumidor de kafka ni perder el estado?"*
 
-### 10. Empaquetado y despliegue (`Dockerfile` / Cloud)
-* **Contexto:** Creación del contenedor de Central y análisis de alternativas de despliegue en la nube a coste cero.
+### 10. Revocación y restauración de claves desde Central (`WM_Central/station_security.py` / `API_Central/__main__.py`)
+* **Contexto:** Mecanismo administrativo (`POST /api/stations/<station>/revoke`) para invalidar las claves de una WS concreta ante sospecha de vulnerabilidad, pasándola a "Fuera de servicio" hasta que el Monitor complete una nueva autenticación.
 * **Prompts:**
-  1. > *"que es exactamente lo del dockerfile y como tenemos que montarlo junto con el requirements.txt para meter nuestras apps en contenedores?"*
-  2. > *"quiero mirar ahora lo de railway o aws, que me recomiendas? la idea es gastar 0 euros y que soporte tanto la web como los sockets y kafka"*
+  1. > *"como planteamos la opcion de 'restaurar/revocar claves' de una ws concreta desde central (`POST /api/stations/<ws>/revoke`)? la idea es borrarle la clave en central, pasar la ws a fuera de servicio (parando el riego si estaba en curso) y que solo vuelva a funcionar cuando el monitor se autentique otra vez desde su menu"*
 
-### 11. Análisis del enunciado y reparto asíncrono de la práctica (`contracts/contrato.md`)
-* **Contexto:** Comprensión global de la arquitectura distribuida y división equitativa del trabajo entre dos integrantes sin conflictos de Git.
+### 11. Registro estructurado de auditoría en Central (`WM_Central/database.py` / `WM_Central/logs.py`)
+* **Contexto:** Diseño del subsistema de auditoría persistente en `database.py` (`audit(...)`) y registro de eventos en `logs.py` con fecha/hora, actor, IP de origen (WS, FO o cliente vía `X-WM-Origin`), tipo de acción y detalles del evento.
 * **Prompts:**
-  1. > *"tengo que hacer la practica de water_management, quiero que nos expliques que hay que hacer, como funciona lo de kafka con los sockets y como organizarlo todo sin hacer codigo aun"*
-  2. > *"vale pero repartelo para que podamos hacerlo los dos por separado en casa subiendo codigo a github sin pisarnos, que quede equilibrado de tiempo y dificultad"*
+  1. > *"necesitamos un registro de auditoria estructurado con fecha/hora, quien y desde que ip (ws o fo), que accion ha hecho y parametros. como registramos la ip real del cliente cuando viene por API_Central (`X-WM-Origin`) y como guardamos la auditoria en `database.py` y `logs.py` para consultarla desde el dashboard?"*
 
-### 12. Evolución de la Práctica 1 de sockets al registro de estaciones (`WM_Central.py` / `WM_WS_M.py`)
-* **Contexto:** Adaptación del servidor concurrente de sockets (Anexo 1b) para implementar el registro inicial de monitores.
+### 12. Desacoplamiento de `API_Central` mediante API interna de Central (`API_Central/__main__.py` / `WM_Central/internal_api.py`)
+* **Contexto:** Separación de `API_Central` (puerto `5443`) como fachada HTTP pública que no toca SQLite directamente, sino que valida rutas, gestiona CORS (`WM_FRONT_ORIGINS`) y reenvía las peticiones autenticadas con `internal.token` a la API interna de `WM_Central` (`internal_api.py`, puerto `5001`).
 * **Prompts:**
-  1. > *"como empezamos con el codigo? el anexo 1b dice algo de basarnos en la practica 1 de sockets, que partes reutilizamos del servidor concurrente y como planteamos el primer registro?"*
+  1. > *"en la release 1 teniamos la web metida dentro de WM_Central, pero ahora el diagrama separa WM_Central, API_Central y el Front. para que API_Central no acceda directamente a sqlite, tiene sentido exponer una api interna en WM_Central (`internal_api.py`, puerto 5001) protegida con un secreto interno (`internal.token`) y que API_Central (puerto 5443) haga de fachada?"*
+  2. > *"como validamos en `API_Central/__main__.py` solo las rutas permitidas (`/api/stations`, `/api/operators`, `/api/irrigations`, `/api/weather/<ws>`, `/api/stations/<ws>/<action>`, etc.) y devolvemos un 503 controlado (`CENTRAL_NO_DISPONIBLE`) si Central esta caida?"*
 
-### 13. Diseño del contrato de comunicaciones y utilidades comunes (`contracts/contrato.md` / `wm_common.py`)
-* **Contexto:** Definición formal de las tramas TCP, topics y esquemas JSON de Kafka, junto con el módulo compartido `wm_common.py`.
+### 13. Módulo `WM_Dashboard` independiente en Python y visualización multi-pantalla (`WM_Dashboard/`)
+* **Contexto:** Creación del módulo web desacoplado en Python (`WM_Dashboard/__main__.py`, `index.html`, `dashboard.js`, `dashboard.css` en puerto `5000`, tras valorar Node.js y descartarlo para mantener un único stack Python), consumiendo `API_Central` (`5443`) con CORS habilitado y soportando múltiples navegadores simultáneos.
 * **Prompts:**
-  1. > *"vamos a definir el contrato de comunicaciones pero lo mas simple y limpio posible. como estructuramos wm_common.py para leer por lineas en los sockets sin que se corten los mensajes y tener las funciones de kafka en un solo sitio?"*
-  2. > *"que topics de kafka y que campos json minimos ponemos en el contrato para las peticiones del operario, las ordenes a las estaciones y la telemetria?"*
+  1. > *"en el enunciado recomiendan node.js para el Front, pero como todo el proyecto esta en python preferimos hacer `WM_Dashboard/` tambien en python en el puerto 5000. como lo dejamos totalmente desacoplado para que el navegador consulte todo a `API_Central` (puerto 5443) con CORS configurado en `WM_FRONT_ORIGINS` y se pueda abrir desde varias pantallas a la vez?"*
+  2. > *"que columnas y paneles nuevos tenemos que añadir en `dashboard.js` e `index.html` respecto a la release 1 para cumplir la rubrica (estado de registro, activacion, token, localizacion, clima y alertas de WM_W, operarios, auditoria y mensajes de error)?"*
 
-### 14. Latidos de salud, números de secuencia y traducción de errores (`WM_WS_M.py` / `WM_WS_E.py`)
-* **Contexto:** Implementación del heartbeat `PING/PONG` entre Monitor y Engine y notificación por transición de estado a Central.
+### 14. Integración con OpenWeather API en `WM_W` (`WM_W/WM_W.py` / `WM_W/fixture.py`)
+* **Contexto:** Implementación del módulo meteorológico (Weather Control Office) consultando `https://api.openweathermap.org/data/2.5/weather` cada 4 segundos (`POLL_SECONDS = 4`), saneando errores para no exponer nunca la `API_KEY` en consola y añadiendo un simulador (`fixture.py`) para pruebas.
 * **Prompts:**
-  1. > *"por que hace falta meter un numero de secuencia en los mensajes ping y pong entre el monitor y el engine? explicame como evita eso falsos ok"*
-  2. > *"en vez de llenar la consola todo el rato con health ok o que salgan errores raros tipo `[Errno 111] Connection refused`, como lo hacemos para que solo avise cuando cambie de ok a ko y traduzca esos errores a español claro?"*
+  1. > *"ya tenemos la api key gratuita de openweather. en el json de `data/2.5/weather` la temperatura viene en kelvin (`282.55`). es mejor pasarle `units=metric` o convertirlo nosotros, y que campos del array `weather` tenemos que mirar para detectar lluvia?"*
+  2. > *"como hacemos en `WM_W/WM_W.py` para consultar cada 4 segundos todas las ciudades sin bloquear el menu, evitar que se imprima la url con la api key si hay un error HTTP y poder probar el clima tambien con un simulador local (`fixture.py`)?"*
 
-### 15. Simulador de Central y pruebas aisladas de estación (`WM_WS_M.py` / `WM_WS_E.py`)
-* **Contexto:** Verificación de la reconexión automática y transiciones de salud de la estación antes de integrar con la Central real.
+### 15. Cambio de ciudades en tiempo real y configuración externa en `WM_W` (`WM_W/WM_W.py` / `weather_cities.json`)
+* **Contexto:** Cumplimiento del requisito de evaluación que permite al profesor cambiar la ciudad de cualquier WS en caliente desde un menú o archivo (`weather_cities.json`) sin reiniciar ningún módulo.
 * **Prompts:**
-  1. > *"como puedo probar por mi cuenta que el monitor y el engine reconectan solos si se cae central o si mato el engine a mitad, sin tener todavia el resto conectado?"*
+  1. > *"en la correccion el profesor nos va a pedir cambiar la ciudad de una ws en caliente (por ejemplo ponerle una ciudad donde este helando o lloviendo) sin reiniciar nada. como hacemos en WM_W un menu en consola que actualice `weather_cities.json` de forma atomica mientras el hilo de polling sigue consultando cada 4 segundos?"*
 
-### 16. Configuración y aprovisionamiento de instancia en AWS EC2 (Cloud)
-* **Contexto:** Creación paso a paso de la máquina virtual Ubuntu 24.04 LTS en AWS, configuración de claves SSH y Docker.
+### 16. Lógica de alertas climáticas y parada limpia del riego (`WM_Central/weather.py` / `WM_W/WM_W.py`)
+* **Contexto:** Coordinación de la alerta por helada (< 0 ºC) o lluvia mediante `PUT /api/weather/<station>`, respetando la regla de que un riego en curso debe finalizar con normalidad antes de pasar la estación a "Fuera de servicio".
 * **Prompts:**
-  1. > *"vamos a crear ya la instancia ec2 en aws con ubuntu 24.04. que tipo de instancia elegimos del free tier y como instalamos docker y docker compose nada mas entrar?"*
-  2. > *"al intentar entrar por ssh desde powershell con la clave .pem me sale `UNPROTECTED PRIVATE KEY FILE` y me rechaza la conexion, como arreglo los permisos del archivo en windows?"*
+  1. > *"he leido con cuidado la guia de correccion y hay un matiz importante: si baja de 0 grados o llueve y la ws esta regando, NO se corta de golpe como en una fuga, sino que el riego termina con normalidad y DESPUES pasa a fuera de servicio. como implementamos esa logica en `WM_Central/weather.py`?"*
+  2. > *"cuando el clima vuelve a ser bueno y WM_W cancela la alerta, como nos aseguramos de que central restaure la ws a disponible solo si estaba fuera de servicio por clima, y no si estaba en fuga, bloqueada manualmente o con las claves revocadas?"*
 
-### 17. Reglas de firewall y Security Group en AWS (`5000`, `6000`, `9092`)
-* **Contexto:** Apertura de puertos de entrada en AWS para el panel HTTP, el servidor de sockets de Central y el broker Kafka.
+### 17. Pruebas de los endpoints REST y seguridad con Postman (`WM_Registry` / `API_Central`)
+* **Contexto:** Verificación independiente de las APIs REST exigida en la rúbrica, comprobando altas, bajas, autenticación `Bearer` sobre HTTPS y códigos de error HTTP.
 * **Prompts:**
-  1. > *"que puertos tenemos que abrir en las inbound rules del security group de aws para que desde los pcs de clase podamos entrar al panel web, conectar los monitores por socket y llegar a kafka?"*
+  1. > *"la guia dice que el api del registry se tiene que poder consumir tambien desde postman. que coleccion de pruebas basicas deberiamos preparar en postman (alta con Bearer, consulta, alta duplicada 409, renovacion de token, baja y peticion sin autorizar 401) y como configuramos nuestro certificado autofirmado en postman para probar https en el 5444?"*
 
-### 18. Configuración de Kafka `advertised.listeners` e IP dinámica (`.env` / `docker-compose.yml`)
-* **Contexto:** Resolución del problema de direccionamiento de Kafka en la nube cuando cambia la IP pública de EC2 al apagar y encender la instancia.
+### 18. Resiliencia ante caídas de los nuevos módulos (`wm_messages.py` / `WM_Dashboard` / `API_Central` / `WM_W` / `WM_Registry`)
+* **Contexto:** Aislamiento de fallos para garantizar que la caída de cualquiera de los módulos de la Release 2 no interrumpa los riegos activos ni tumbe el resto del ecosistema, mostrando mensajes claros y de restauración mediante `wm_messages.py`.
 * **Prompts:**
-  1. > *"en aws ya estan corriendo central y kafka, pero cuando conecto el engine o el fo desde mi pc se quedan pillados. que es eso de `KAFKA_ADVERTISED_LISTENERS` y por que kafka les devuelve una direccion a la que no pueden entrar?"*
-  2. > *"cada vez que apagamos y encendemos la maquina de aws cambia la ip publica y deja de ir kafka. como ponemos la ip en un .env con `KAFKA_PUBLIC_HOST` para cambiarla en un momento sin tocar el docker-compose?"*
+  1. > *"estamos probando a matar uno por uno los modulos nuevos con ctrl+c (WM_Dashboard, API_Central, WM_W y WM_Registry) mientras hay un riego en marcha. si se cae API_Central o WM_Registry el riego sigue bien, pero como gestionamos en `wm_messages.py` y en WM_W los reintentos y los mensajes de caida y restauracion?"*
+  2. > *"como hacemos para que si cae OpenWeather o API_Central, tanto WM_Central como WM_Dashboard muestren mensajes controlados tipo 'Imposible acceder al clima. Conexion con OpenWeather no disponible.' sin que la tabla del panel se quede en blanco?"*
 
-### 19. Desacoplamiento del latido local Monitor-Engine ante caída de Central (`WM_WS_M.py`)
-* **Contexto:** Garantía de continuidad de un riego activo aunque se pierda temporalmente la conexión TCP entre el Monitor y Central.
+### 19. Contenerización y despliegue en AWS EC2 de la arquitectura completa (`docker-compose.yml` / AWS Security Group)
+* **Contexto:** Ampliación del despliegue en la nube en AWS EC2 para levantar los 5 servicios en Docker (`broker`, `central`, `registry`, `api_central`, `front`) compartiendo los volúmenes persistentes (`sqlite_data`, `kafka_data`) y el directorio `.wm-private` montado en solo lectura.
 * **Prompts:**
-  1. > *"probando caidas hemos visto un fallo: si tiramos central a mitad de un riego, el monitor se pone a reconectar con central y deja de mandarle pings al engine, asi que el engine corta el riego por timeout. como separamos los dos bucles para que el riego siga hasta terminar aunque central este caida?"*
+  1. > *"en aws ahora tenemos 5 servicios en el `docker-compose.yml` (`broker`, `central`, `registry`, `api_central` y `front`), con sqlite en el volumen `sqlite_data`. como montamos los certificados y el `internal.token` desde `.wm-private` en solo lectura (`:ro`) en cada contenedor que los necesita?"*
+  2. > *"que puertos nuevos tenemos que abrir en el security group de aws respecto a la release 1 para que desde los dos pcs del laboratorio lleguemos a WM_Dashboard (5000), a API_Central (5443), a WM_Registry HTTPS (5444), a Central TLS (6000) y a Kafka (9092)?"*
 
-### 20. Bitácora persistente del Engine ante caídas (`wm_state.py` / `EngineJournal`)
-* **Contexto:** Prevención de la pérdida de progreso de riego o del mensaje final `END` si el proceso Engine o el broker caen.
+### 20. Escenario distribuido en laboratorio y pruebas automatizadas (`WaterManagement.bat` / `tests/` / `tools/simulacro.py`)
+* **Contexto:** Adaptación del despliegue Docker en laboratorio (PC 1 con `WM_FO` y `WM_W`; PC 2 con `WM_WS_M` y `WM_WS_E`) y verificación integral con `tests/` (`test_security.py`, `test_weather.py`, `test_front.py`) y `tools/simulacro.py`.
 * **Prompts:**
-  1. > *"si se cae el engine en mitad de un riego o justo al acabar cuando kafka esta caido, al volver a abrirlo tiene amnesia y pierde todo lo que llevaba regado. como montamos un journal en sqlite para ir guardando por donde va y que retome el riego al arrancar?"*
-  2. > *"y si el riego termina mientras kafka no responde, como guardamos el mensaje final pendiente en el journal para que el engine lo reenvie en cuanto vuelva la conexion?"*
+  1. > *"en el laboratorio ahora en el PC 1 van los operarios (WM_FO) junto con WM_W, y en el PC 2 las estaciones (WM_WS_M y WM_WS_E), todo en docker. como adaptamos `WaterManagement.bat` y `tools/local_lab.ps1` para levantar el escenario completo y probar caidas sin tocar codigo?"*
+  2. > *"como estructuramos los tests en `tests/` (`test_security.py`, `test_weather.py`, `test_front.py`) y un script `tools/simulacro.py` para validar en automatico el alta en registry, el cifrado AES-GCM, el fallo de clave, la revocacion y las alertas climaticas antes de la defensa?"*
 
-### 21. Persistencia transaccional e idempotencia en Central (`WM_Central.py` / `central_outbox`)
-* **Contexto:** Almacenamiento de peticiones (`requests`), cola de salida (`central_outbox`) y offsets de Kafka en SQLite para tolerar caídas de Central.
+### 21. Mejoras opcionales de seguridad (Certificados y seguridad en Kafka)
+* **Contexto:** Análisis de los aspectos técnicos opcionales valorados positivamente en la guía de corrección para decidir alcance y viabilidad antes de la entrega.
 * **Prompts:**
-  1. > *"si central se cae mientras una estacion esta regando y la volvemos a encender cuando ya ha terminado, como hacemos con sqlite para que central lea el end de kafka al arrancar y actualice el historial sin perder nada?"*
-  2. > *"como evitamos con el `request_id` que si se reintenta un mensaje tras un corte de red se ejecute dos veces el mismo riego?"*
+  1. > *"en la guia salen como puntos extra identificar cada ws ante el registry con un certificado autofirmado o meter SSL/SASL en kafka. como ya ciframos los mensajes de las estaciones con AES-GCM a nivel de aplicacion, cuanto complica el despliegue en aws meter SSL/SASL en kafka? nos conviene dejar kafka en plaintext con cifrado en aplicacion o cambiarlo?"*
 
-### 22. Recuperación de sesión del Operario y buzón de respuestas (`WM_FO.py` / `ResponseInbox`)
-* **Contexto:** Persistencia del estado del operario tras reinicio y drenado por lotes de mensajes en Kafka sin pérdida de eventos `END`.
+### 22. Auditoría final contra la Guía de Corrección y preparación de la defensa
+* **Contexto:** Revisión exhaustiva de cada apartado de la rúbrica de Release 2 y preparación del guion de pruebas en vivo y de la memoria técnica.
 * **Prompts:**
-  1. > *"cuando cerramos el operario en pleno riego y lo volvemos a abrir se olvida de que tenia un riego activo. como guardamos su estado local para que al arrancar recupere el seguimiento automaticamente?"*
-  2. > *"al pedir la lista de estaciones o recuperar el estado, a veces el mensaje `END` llega mezclado en kafka y se pierde. como hacemos un buzon (`ResponseInbox`) que lea todos los mensajes pendientes sin tragarse el final del riego?"*
-
-### 23. Eliminación de dependencia de relojes entre máquinas (Clock Skew)
-* **Contexto:** Corrección de rechazos falsos por diferencias de hora del sistema entre los ordenadores del laboratorio y la instancia en la nube.
-* **Prompts:**
-  1. > *"nos pasa una cosa rarisima entre dos ordenadores: si el reloj de windows va unos segundos desfasado respecto al de aws, las ordenes caducan solas nada mas llegar por el campo `expires`. como quitamos esa dependencia de la hora del reloj para que no falle en el laboratorio?"*
-
-### 24. Interfaz interactiva del Operario y procesamiento por lotes (`WM_FO.py` / `solicitudes.txt`)
-* **Contexto:** Diseño del menú continuo en consola para el operario con soporte de riego manual y lectura secuencial de archivo con pausa de 4 segundos.
-* **Prompts:**
-  1. > *"queremos que el operario arranque pasandole solo el broker y su id, y se quede en un menu interactivo para ver estaciones, pedir riegos manuales o lanzar el txt de solicitudes esperando los 4 segundos entre una y otra sin pararse si alguna da error. como organizamos ese bucle?"*
-
-### 25. Consola de eventos en vivo en el Dashboard web (`WM_Central/logs.py` / `index.html`)
-* **Contexto:** Incorporación de un visor tipo terminal en el panel web de Central para monitorizar todos los eventos distribuidos durante la defensa.
-* **Prompts:**
-  1. > *"para enseñar mejor lo que pasa por detras en la entrega, como podemos meter abajo del todo en la web de central una caja tipo terminal que vaya sacando los logs en tiempo real con un boton de pausar y otro de limpiar?"*
-
-### 26. Escalabilidad dinámica y alta en caliente de estaciones y operarios (`/api/catalog`)
-* **Contexto:** Creación de un endpoint idempotente en Central para registrar nuevas estaciones (`WS-XX`) u operarios (`FO-XX`) en caliente sin reiniciar el servidor.
-* **Prompts:**
-  1. > *"si en la defensa el profesor nos pide levantar una estacion nueva como WS-05 o un operario FO-03 al vuelo, central los rechaza porque no estan en la base de datos. como hacemos un endpoint `/api/catalog` en central para darlos de alta en caliente sin reiniciar nada?"*
-
-### 27. Orquestador interactivo y simulación de caídas (`WaterManagement.bat` / `tools/launcher.ps1`)
-* **Contexto:** Automatización del despliegue local en Docker con menús para escalar nodos, recuperar consolas tras caídas y limpiar contenedores conservando volúmenes.
-* **Prompts:**
-  1. > *"queremos hacer un `WaterManagement.bat` interactivo para no tener que escribir comandos largos de docker en el examen, que nos deje elegir la ip de aws, levantar estaciones u operarios concretos (`fo 1`, `ws 2`, `3-5`) y nos abra sus consolas listas. como lo montamos con powershell?"*
-  2. > *"como le añadimos tambien al .bat una opcion para matar contenedores en seco (`kill`) y probar las caidas delante del profesor, y otra opcion `clean` que borre los contenedores pero sin borrar los volumenes donde se guarda el estado?"*
+  1. > *"revisa punto por punto la guia de correccion de la release 2 frente a lo que tenemos montado para ver si nos falta algun detalle, mensaje de error o caso de resiliencia antes de cerrar el repo"*
+  2. > *"que pasos exactos tenemos que poner en la guia de despliegue de la memoria y que orden de arranque de contenedores seguimos el dia de la defensa para probar clima, revocacion de claves, fallo de clave simetrica y caidas sin liarnos?"*
