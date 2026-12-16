@@ -26,7 +26,7 @@ $script:StationSettings = @{}
 $script:RequiredSources = @('Dockerfile', 'docker-compose.yml', '.dockerignore', 'requirements.txt',
     'wm_common.py', 'wm_state.py', 'wm_security.py', 'wm_messages.py', 'WM_Central/__init__.py', 'WM_Central/database.py', 'WM_Central/WM_Central.py',
     'WM_Central/logs.py', 'WM_Central/station_security.py', 'WM_Central/weather.py', 'WM_Central/internal_api.py',
-    'API_Central/__main__.py', 'WM_Registry/__main__.py', 'WM_W/WM_W.py', 'WM_W/fixture.py',
+    'API_Central/__main__.py', 'WM_Registry/__main__.py', 'WM_W/WM_W.py',
     'WM_Dashboard/__init__.py', 'WM_Dashboard/__main__.py', 'WM_Dashboard/index.html', 'WM_Dashboard/dashboard.css', 'WM_Dashboard/dashboard.js',
     'WM_FO/WM_FO.py', 'WM_WS/WM_WS_M/WM_WS_M.py', 'WM_WS/WM_WS_E/WM_WS_E.py')
 
